@@ -123,38 +123,44 @@ pub fn apply(desk: &mut Desk, action: &UndoAction) -> Result<(), CoreError> {
 }
 
 fn restore_items(desk: &mut Desk, items: &[ItemRestore]) {
+    // 1. 先恢复元数据、解除抑制、清掉未分组区残留；
+    //    仅清理将要恢复的可写栅栏归属，绝不误删只读镜像中的并存成员。
     for item in items {
         let id = item.icon.id.clone();
         desk.icons
             .entry(id.clone())
             .or_insert_with(|| item.icon.clone());
-        // 先按快照清除所有归属，再按记录恢复——删除栅栏后成员曾被挪到未分组区，
-        // 直接追加会留下“既在栅栏又在未分组区”的重复归属。
         desk.free_icons.retain(|x| x != &id);
-        for fence in &mut desk.fences {
-            fence.icon_ids.retain(|x| x != &id);
-        }
-        for (fence_id, index) in &item.locations {
-            match fence_id {
-                Some(fid) => {
-                    if let Some(fence) = desk.fence_mut(*fid)
-                        && !fence.icon_ids.iter().any(|x| x == &id)
-                    {
-                        let at = (*index).min(fence.icon_ids.len());
-                        fence.icon_ids.insert(at, id.clone());
-                    }
-                }
-                None => {
-                    if !desk.free_icons.iter().any(|x| x == &id) {
-                        let at = (*index).min(desk.free_icons.len());
-                        desk.free_icons.insert(at, id.clone());
-                    }
-                }
-            }
-        }
         for (fid, path) in &item.suppressed {
             if let Some(fence) = desk.fence_mut(*fid) {
                 fence.suppressed_paths.retain(|p| p != path);
+            }
+        }
+    }
+    // 2. 收集全部待插回位置，按 (目标栅栏, 原下标) 升序排列后再插入，
+    //    保证非升序多选删除后撤销能恢复完全一致的原始顺序。
+    let mut insertions: Vec<(Option<u64>, usize, String)> = Vec::new();
+    for item in items {
+        for (fence_id, index) in &item.locations {
+            insertions.push((*fence_id, *index, item.icon.id.clone()));
+        }
+    }
+    insertions.sort_by_key(|(fid, idx, _)| (*fid, *idx));
+    for (fence_id, index, id) in insertions {
+        match fence_id {
+            Some(fid) => {
+                if let Some(fence) = desk.fence_mut(fid)
+                    && !fence.icon_ids.iter().any(|x| x == &id)
+                {
+                    let at = index.min(fence.icon_ids.len());
+                    fence.icon_ids.insert(at, id);
+                }
+            }
+            None => {
+                if !desk.free_icons.iter().any(|x| x == &id) {
+                    let at = index.min(desk.free_icons.len());
+                    desk.free_icons.insert(at, id);
+                }
             }
         }
     }

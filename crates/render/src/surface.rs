@@ -54,19 +54,27 @@ impl CompositionSurface {
             right: self.width as i32,
             bottom: self.height as i32,
         };
-        let mut _offset = POINT::default();
-        let target: ID2D1DeviceContext = unsafe { interop.BeginDraw(Some(&rect), &mut _offset)? };
+        let mut offset = POINT::default();
+        let target: ID2D1DeviceContext = unsafe { interop.BeginDraw(Some(&rect), &mut offset)? };
         // 绘制表面来自合成图形设备，其设备上下文 DPI 跟随系统；显式 96 保证
         // 1 DIP = 1 物理像素（否则高 DPI 下物理像素布局会被目标 DPI 放大而超界）。
         unsafe { target.SetDpi(96.0, 96.0) };
-        Ok(Frame { interop, target })
+        Ok(Frame {
+            interop,
+            target,
+            offset,
+            finished: false,
+        })
     }
 }
 
-/// 一帧绘制会话。`finish` 提交 D2D 绘制并结束绘制表面。
+/// 一帧绘制会话。`finish` 提交 D2D 绘制并结束绘制表面；若中途出错提前离开作用域，
+/// `Drop` 自动调用 `EndDraw()` 防止表面永久锁死。
 pub struct Frame {
     interop: ICompositionDrawingSurfaceInterop,
     target: ID2D1DeviceContext,
+    offset: POINT,
+    finished: bool,
 }
 
 impl Frame {
@@ -75,10 +83,24 @@ impl Frame {
         &self.target
     }
 
+    /// DComp 图集返回的子区域偏移（物理像素），绘制前必须叠加到 D2D 平移矩阵中。
+    pub fn offset(&self) -> (f32, f32) {
+        (self.offset.x as f32, self.offset.y as f32)
+    }
+
     /// 结束绘制并提交表面（随后调用方应 `RequestCommitAsync`）。
-    pub fn finish(self) -> Result<()> {
+    pub fn finish(mut self) -> Result<()> {
+        self.finished = true;
         unsafe { self.interop.EndDraw()? };
         Ok(())
+    }
+}
+
+impl Drop for Frame {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = unsafe { self.interop.EndDraw() };
+        }
     }
 }
 

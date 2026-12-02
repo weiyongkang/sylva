@@ -449,12 +449,26 @@ pub(crate) fn edit_click(rt: &mut Runtime, x: f32) {
     position_ime_window(rt);
 }
 
-/// 双击/右键打开：按显式成员列表反查并启动。
-pub(crate) fn start_inplace_rename(rt: &mut Runtime, target: EditTarget) {
-    // 初始文本 + 定位矩形（物理像素）
+/// 双击/右键/控制中心启动内联重命名；支持指定覆盖矩形（如在控制中心头卡内就地改名）。
+pub(crate) fn start_inplace_rename_at(
+    rt: &mut Runtime,
+    target: EditTarget,
+    custom_rect: Option<RectF>,
+) {
+    // 只读镜像（收件箱 / 文件夹门户）禁止通过 F2 改写磁盘文件名。
+    if let EditTarget::Item { fence, .. } = target
+        && rt
+            .desk
+            .fences
+            .get(fence)
+            .is_some_and(|f| f.kind.is_read_only())
+    {
+        crate::show_toast(rt, "只读镜像栅栏不支持重命名项目", ToastAction::Info);
+        return;
+    }
     let (current, rect) = match target {
         EditTarget::Item { fence, icon } => {
-            let Some(r) = item_label_rect(rt, fence, icon) else {
+            let Some(r) = custom_rect.or_else(|| item_label_rect(rt, fence, icon)) else {
                 tracing::warn!(fence, icon, "无法定位图标标签，跳过就地改名");
                 return;
             };
@@ -471,15 +485,19 @@ pub(crate) fn start_inplace_rename(rt: &mut Runtime, target: EditTarget) {
             }) else {
                 return;
             };
-            (name, fence_title_rect(rt, fence))
+            (
+                name,
+                custom_rect.unwrap_or_else(|| fence_title_rect(rt, fence)),
+            )
         }
     };
+    let end_col = current.chars().count();
     rt.edit = Some(InlineEdit {
         target,
         rect,
         lines: vec![current],
         line: 0,
-        col: 0,
+        col: end_col,
         placeholder: String::new(),
         single_line: true,
         focused: true,
@@ -492,6 +510,10 @@ pub(crate) fn start_inplace_rename(rt: &mut Runtime, target: EditTarget) {
     tracing::info!(target = ?target, "开始就地重命名（D2D 内联）");
 }
 
+pub(crate) fn start_inplace_rename(rt: &mut Runtime, target: EditTarget) {
+    start_inplace_rename_at(rt, target, None);
+}
+
 /// 应用重命名结果：返回内容是否真的变化（变化才触发重绘）。
 pub(crate) fn apply_rename(rt: &mut Runtime, target: EditTarget, new_name: &str) -> bool {
     let new_name = new_name.trim();
@@ -500,34 +522,50 @@ pub(crate) fn apply_rename(rt: &mut Runtime, target: EditTarget, new_name: &str)
     }
     match target {
         EditTarget::FenceTitle { fence } => {
-            let Some(f) = rt.desk.fences.get_mut(fence) else {
+            let Some(fence_id) = rt.desk.fences.get(fence).map(|f| f.id) else {
                 return false;
             };
-            let old = f
-                .title
-                .clone()
-                .unwrap_or_else(|| format!("栅栏 {}", fence + 1));
-            if old == new_name {
-                return false;
+            let before = rt.desk.clone();
+            match sylva_core::commands::rename_fence(
+                &mut rt.desk,
+                fence_id,
+                Some(new_name.to_string()),
+            ) {
+                Ok(true) => {
+                    if crate::persist::commit_or_rollback(rt, before, "栅栏改名") {
+                        tracing::info!(fence, name = new_name, "栅栏改名");
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Ok(false) => false,
+                Err(e) => {
+                    tracing::warn!(fence, "栅栏改名失败: {e}");
+                    false
+                }
             }
-            f.title = Some(new_name.to_string());
-            let _ = rt.store.save(&rt.desk);
-            tracing::info!(fence, name = new_name, "栅栏改名");
-            true
         }
         EditTarget::Item { fence, icon } => commit_icon_rename(rt, fence, icon, new_name),
     }
 }
 
-/// 重命名栅栏内图标（编辑程序名字）：改的是磁盘上的真实文件名（快捷方式保持
-/// `.lnk`/`.url`/`.appref-ms` 扩展名），改名后重建元数据、位图与引用。
-/// 返回内容是否真的变化。
+/// 重命名栅栏内图标（仅允许普通可写栅栏）：改名后重建元数据、位图与引用。
 pub(crate) fn commit_icon_rename(
     rt: &mut Runtime,
     fence: usize,
     icon: usize,
     new_name: &str,
 ) -> bool {
+    if rt
+        .desk
+        .fences
+        .get(fence)
+        .is_some_and(|f| f.kind.is_read_only())
+    {
+        crate::show_toast(rt, "只读镜像栅栏不支持重命名项目", ToastAction::Info);
+        return false;
+    }
     let (id, path, current) = match rt.desk.fences.get(fence).and_then(|f| f.icon_ids.get(icon)) {
         Some(id) => match rt.desk.icons.get(id) {
             Some(ic) => (id.clone(), ic.path.clone(), ic.display_name.clone()),
@@ -550,12 +588,11 @@ pub(crate) fn commit_icon_rename(
     if new_path_str == old_path {
         return false;
     }
-    // 磁盘改名：与原文件夹名一致——Windows 资源管理器也是这样直接改文件
     if let Err(e) = std::fs::rename(&old_path, &new_path) {
         tracing::warn!(old_path, new_path = %new_path_str, "文件改名失败: {e}");
+        crate::show_toast(rt, "重命名失败：文件名无效或被占用", ToastAction::Info);
         return false;
     }
-    // 重建 DesktopItem（新路径 → 新 id/显示名/类别），替换 items 池中的项
     let new_item = match sylva_shell::items::item_from_path(&new_path_str) {
         Ok(it) => it,
         Err(e) => {
@@ -563,21 +600,20 @@ pub(crate) fn commit_icon_rename(
             return false;
         }
     };
+    let before = rt.desk.clone();
     let new_display = new_item.display_name.clone();
     let new_id = new_item.id.clone();
     if let Some(idx) = rt.item_index.remove(&id) {
         rt.items[idx] = new_item;
         rt.item_index.insert(new_id.clone(), idx);
     }
-    // 更新元数据：旧 id 换新 id，path/显示名/详情按新路径补齐
     if let Some(mut ic) = rt.desk.icons.remove(&id) {
         ic.id = new_id.clone();
         ic.display_name = new_display;
         ic.path = Some(new_path_str.clone());
-        sylva_core::details::enrich(&mut ic, &new_path_str);
+        crate::file_ops::enrich_icon_from_path(&mut ic, &new_path_str);
         rt.desk.icons.insert(new_id.clone(), ic);
     }
-    // 替换栅栏成员与自由区引用
     for f in &mut rt.desk.fences {
         if let Some(pos) = f.icon_ids.iter().position(|x| x == &id) {
             f.icon_ids[pos] = new_id.clone();
@@ -586,9 +622,8 @@ pub(crate) fn commit_icon_rename(
     if let Some(pos) = rt.desk.free_icons.iter().position(|x| x == &id) {
         rt.desk.free_icons[pos] = new_id.clone();
     }
-    // 新 id → 新位图槽（不复用旧槽，避免与既有槽冲突），重新提取图标
     rt.bitmap_ids.remove(&id);
-    let slot = rt.bitmap_ids.values().copied().max().unwrap_or(0) + 1;
+    let slot = rt.alloc_bitmap_id();
     if let Some(idx) = rt.item_index.get(&new_id).copied() {
         match sylva_shell::icons::extract_icon(&rt.items[idx], ICON_EXTRACT_SIZE) {
             Ok(data) => {
@@ -598,21 +633,28 @@ pub(crate) fn commit_icon_rename(
             Err(e) => tracing::warn!(new_path = %new_path_str, "改名后图标提取失败: {e}"),
         }
     }
-    let _ = rt.store.save(&rt.desk);
-    tracing::info!(old_path, new_path = %new_path_str, "图标改名");
-    true
+    let saved = crate::persist::commit_or_rollback(rt, before, "图标改名");
+    if saved {
+        tracing::info!(old_path, new_path = %new_path_str, "图标改名");
+    }
+    saved
 }
 
 /// 注入一次「仅重绘」事件：让 `handle_event` 尾部重建场景与命中模型。
 pub(crate) fn inject_rebuild(rt: &mut Runtime) {
-    let ev = Box::new(OverlayEvent::EditCommitted);
-    unsafe {
-        let _ = PostMessageW(
+    let raw = Box::into_raw(Box::new(OverlayEvent::EditCommitted));
+    let ok = unsafe {
+        PostMessageW(
             Some(rt.hwnd),
             WM_SYLVA_INJECT,
             WPARAM(0),
-            LPARAM(Box::into_raw(ev) as isize),
-        );
+            LPARAM(raw as isize),
+        )
+    };
+    if ok.is_err() {
+        unsafe {
+            let _ = Box::from_raw(raw);
+        }
     }
 }
 
@@ -646,12 +688,17 @@ pub(crate) fn item_label_rect(rt: &Runtime, fence: usize, icon: usize) -> Option
     let inner_w = (f.bounds.w - 2.0 * pad).max(1.0);
     match f.appearance.layout {
         FenceLayout::Grid => {
-            let cell_w = cell.cell_w;
             let row_h = cell.cell_h;
-            let cols = ((inner_w / cell_w).floor() as usize).max(1);
+            let (cols, cell_w) = if f.appearance.grid_cols > 0 {
+                let c = f.appearance.grid_cols as usize;
+                let min_w = cell.icon + 8.0 * s;
+                (c, (inner_w / c as f32).max(min_w))
+            } else {
+                let c = ((inner_w / cell.cell_w).floor() as usize).max(1);
+                (c, cell.cell_w)
+            };
             let ix = content_left + (icon % cols) as f32 * cell_w;
             let iy = content_top + (icon / cols) as f32 * row_h - f.scroll;
-            // 编辑框覆盖名称行（加 8·scale 上下余量，见 draw_inline_edit 的 4·scale 内缩）。
             Some(RectF {
                 x: ix + 2.0,
                 y: iy + cell.icon_top() + cell.icon + cell.caption_gap,

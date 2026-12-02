@@ -16,10 +16,11 @@
 //!   由 `OverlayWindow` 独占生命周期，同一线程读写，无需跨线程同步。
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, Ordering};
 
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, TRUE, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CombineRgn, CreateRectRgn, CreateSolidBrush, DeleteObject, EqualRgn, HBRUSH, HDC, HRGN, RGN_OR,
+    CombineRgn, CreateRectRgn, CreateSolidBrush, DeleteObject, HBRUSH, HDC, HRGN, RGN_OR,
     SetBkColor, SetTextColor, SetWindowRgn,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -30,33 +31,36 @@ use windows::Win32::UI::Input::Ime::{
     ImmReleaseContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, MOD_ALT, MOD_CONTROL, MOD_SHIFT, RegisterHotKey, ReleaseCapture, SetCapture,
-    SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_CONTROL, VK_F10, VK_SHIFT,
+    GetDoubleClickTime, GetKeyState, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_SHIFT,
+    RegisterHotKey, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT,
+    TrackMouseEvent, UnregisterHotKey, VK_CONTROL, VK_F10, VK_MENU, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GWLP_USERDATA, GetClassNameW, GetCursorPos, GetForegroundWindow, GetMessageW, GetParent,
-    GetSystemMetrics, GetWindowLongPtrW, GetWindowThreadProcessId, HC_ACTION, HCURSOR, HHOOK,
-    HICON, HTCLIENT, HTTRANSPARENT, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_SIZEALL, IDC_SIZENESW,
-    IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, KillTimer, LoadCursorW, LoadIconW, MSG, MSLLHOOKSTRUCT,
-    PostMessageW, PostQuitMessage, RegisterClassW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_SHOWNA, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    SWP_NOOWNERZORDER, SWP_NOREDRAW, SWP_NOZORDER, SendMessageW, SetCursor, SetForegroundWindow,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
-    UnhookWindowsHookEx, WH_MOUSE_LL, WM_CHAR, WM_CLOSE, WM_CTLCOLOREDIT, WM_DISPLAYCHANGE,
-    WM_DPICHANGED, WM_ERASEBKGND, WM_HOTKEY, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
-    WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_QUERYENDSESSION,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP, WindowFromPoint,
+    GWLP_USERDATA, GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics,
+    GetWindowLongPtrW, GetWindowThreadProcessId, HC_ACTION, HCURSOR, HHOOK, HICON, HTCLIENT,
+    HTTRANSPARENT, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS,
+    IDC_SIZENWSE, IDC_SIZEWE, KillTimer, LoadCursorW, LoadIconW, MSG, MSLLHOOKSTRUCT, PostMessageW,
+    PostQuitMessage, RegisterClassW, SM_CXDOUBLECLK, SM_CXVIRTUALSCREEN, SM_CYDOUBLECLK,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_SHOWNA, SW_SHOWNOACTIVATE,
+    SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOREDRAW, SWP_NOZORDER, SendMessageW, SetCursor,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow,
+    TranslateMessage, UnhookWindowsHookEx, WH_MOUSE_LL, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
+    WM_CTLCOLOREDIT, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND, WM_HOTKEY,
+    WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION,
+    WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCHITTEST, WM_QUERYENDSESSION, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_SETICON, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_POPUP, WindowFromPoint,
 };
 use windows::core::{PCWSTR, Result};
 
-use sylva_core::drag::DropEffect;
+use sylva_core::drag::{DropEffect, DropRejection};
 use sylva_core::model::{FenceLayout, FenceStyle, SidebarPosition};
+use sylva_core::sync::SyncDiff;
 
 /// 窗口类名（全局唯一，单实例）。
 const CLASS_NAME: &str = "SylvaOverlay";
@@ -78,17 +82,24 @@ pub const WM_TRAY: u32 = 0x8000 + 3;
 /// 低层鼠标钩子捕获到“桌面空白处右键”（WM_APP + 4）：App 弹出新建栅栏菜单。
 pub const WM_SYLVA_DESKTOP_MENU: u32 = 0x8000 + 4;
 
+/// 桌面目录变动监听线程投递（WM_APP + 5）：通知 App 触发异步镜像同步（无附加数据）。
+pub const WM_SYLVA_DESKTOP_CHANGED: u32 = 0x8000 + 5;
+
+/// 低层鼠标钩子捕获到“桌面空白处左键双击”（WM_APP + 6）：App 切换 Quick Hide。
+pub const WM_SYLVA_DESKTOP_DBLCLICK: u32 = 0x8000 + 6;
+
 /// 托盘图标 ID（进程内唯一）。
 const TRAY_ID: u32 = 1;
 
-/// 全局退出热键：Ctrl+Shift+F10。GUI 版没有控制台，Ctrl+C 不可用，
-/// 必须有一个干净退出的入口（否则只能杀进程，桌面图标无法恢复）。
-const QUIT_HOTKEY_ID: i32 = 1;
+/// 全局退出热键 ID（默认 Ctrl+Shift+F10）。
+pub const QUIT_HOTKEY_ID: i32 = 1;
 
-/// 控制台（插件面板）开关热键：Ctrl+Alt+T。
-const CONSOLE_HOTKEY_ID: i32 = 2;
-/// Quick hide 热键：Ctrl+Alt+H。
-const QUICK_HIDE_HOTKEY_ID: i32 = 3;
+/// 控制台开关热键 ID（默认 Ctrl+Alt+T）。
+pub const CONSOLE_HOTKEY_ID: i32 = 2;
+/// Quick hide 热键 ID（默认 Ctrl+Alt+H）。
+pub const QUICK_HIDE_HOTKEY_ID: i32 = 3;
+/// 全局图标搜索热键 ID（默认 Ctrl+Alt+F）。
+pub const SEARCH_HOTKEY_ID: i32 = 4;
 
 /// 库同步定时器 ID：周期触发 `SyncLibrary`，App 检查库文件夹中已被外部删除的
 /// 文件，同步移除栅栏对应项（「库内删除 → 栅栏项消失」）。
@@ -107,6 +118,13 @@ const DRAG_OUT_TIMER: usize = 0x5313;
 /// 延迟时长（毫秒）；按住 Shift 可立即拖出。
 const DRAG_OUT_DELAY_MS: u32 = 400;
 
+/// 底部 toast 自动消失定时器（3s 一次性，与 DRAG_OUT_TIMER 独立编号）。
+const TOAST_TIMER: usize = 0x5314;
+const TOAST_MS: u32 = 3000;
+
+/// 折叠栅栏悬停自动展开/卷回延迟定时器（一次性）。
+const PEEK_UNFOLD_TIMER: usize = 0x5315;
+
 /// 右下角缩放手柄尺寸（物理像素）。App 层用同样数值生成手柄命中区域。
 pub const GRIP_SIZE: f32 = 26.0;
 /// 左/右/下边缘的缩放松动距离（物理像素），拖边缘即可改宽/改高。
@@ -124,8 +142,13 @@ const DRAG_OUT_THRESHOLD: f32 = 6.0;
 /// 类只注册一次（同一 HINSTANCE）。
 static CLASS_REGISTERED: OnceLock<()> = OnceLock::new();
 static PROXY_CLASS_REGISTERED: OnceLock<()> = OnceLock::new();
-/// 低层鼠标钩子回调需要找回当前 overlay 窗口（单实例）。
-static DESKTOP_HOOK_HWND: OnceLock<isize> = OnceLock::new();
+/// 低层鼠标钩子回调使用的原子状态（禁止在钩子中解引用 `GWLP_USERDATA` 造成可变别名 UB）。
+static DESKTOP_HOOK_HWND: AtomicIsize = AtomicIsize::new(0);
+static DESKTOP_MENU_ENABLED: AtomicBool = AtomicBool::new(true);
+static DOUBLE_CLICK_HIDE_ENABLED: AtomicBool = AtomicBool::new(false);
+static LAST_DESK_CLICK_MS: AtomicU32 = AtomicU32::new(0);
+static LAST_DESK_CLICK_X: AtomicI32 = AtomicI32::new(0);
+static LAST_DESK_CLICK_Y: AtomicI32 = AtomicI32::new(0);
 
 /// 矩形（虚拟屏幕坐标，物理像素）。
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -182,24 +205,58 @@ pub enum ConsoleZone {
     Expand,
     /// 标题栏「切换桌面」按钮：栅栏 ⇄ 原始桌面。
     DesktopToggle,
-    /// 左侧导航「系统控制」。
+    /// 左侧导航「系统与桌面」。
     NavSystem,
+    /// 左侧导航「恢复与快捷键」。
+    NavRecovery,
     /// 栅栏管理页：选中第 `index` 个栅栏显示详情控制。
     FenceSelect(usize),
+    /// 左侧栅栏列表悬停一键显隐按钮。
+    FenceQuickHide(usize),
     /// 网格单元格档位：小 / 中 / 大。
     FenceCellSize(sylva_core::model::CellSize),
     /// 系统控制：快速隐藏全部栅栏。
     QuickHide,
+    /// 系统控制：一键折叠全部可折叠栅栏。
+    FoldAllFences,
+    /// 系统控制：一键展开全部栅栏。
+    ExpandAllFences,
+    /// 系统控制：一键等距整理排布全部普通/门户栅栏。
+    TidyFences,
+    /// 系统控制：切换深色/浅色/跟随系统主题。
+    ThemeMode(sylva_core::config::ThemeMode),
     /// 系统控制：切换开机自启。
     ToggleAutostart,
     /// 系统控制：允许/禁止栅栏相互叠加。
     ToggleFenceOverlap,
+    /// 系统控制：锁定所有栅栏的位置与尺寸（防止误拖/误缩放）。
+    ToggleLockFences,
+    /// 系统控制：双击桌面空白处切换快速隐藏。
+    ToggleDoubleClickHide,
+    /// 系统控制：桌面收件箱显示「此电脑 / 回收站」。
+    ToggleSystemIcons,
+    /// 恢复与快捷键页：点击录制第 idx 项全局热键。
+    RecordHotkey(u8),
+    /// 恢复与快捷键页：恢复全部默认全局热键。
+    ResetHotkeys,
     /// 系统控制：栅栏间距 −/+（方向 ±1，步长由 App 决定）。
     SettingGap(i32),
     /// 系统控制：桌面留白 −/+。
     SettingInset(i32),
-    /// 系统控制：重置控制中心为屏幕 1/3 默认尺寸。
+    /// 系统控制：重置控制中心为屏幕 1/3 默认尺寸与安全位置。
     ResetConsoleSize,
+    /// 恢复与快捷键页：撤销上一步。
+    UndoLast,
+    /// 恢复与快捷键页：手动创建快照。
+    CreateSnapshot,
+    /// 恢复与快捷键页：恢复指定 ID 快照。
+    RestoreSnapshot(u64),
+    /// 恢复与快捷键页：打开数据目录。
+    OpenDataDir,
+    /// 恢复与快捷键页：导出布局配置到 JSON 文件。
+    ExportConfig,
+    /// 恢复与快捷键页：从 JSON 文件导入布局配置。
+    ImportConfig,
     FenceLayout(FenceLayout),
     FenceStyle(FenceStyle),
     /// 栅栏管理页：设置侧边栏停靠位置（仅 Sidebar 布局有效）。
@@ -215,12 +272,22 @@ pub enum ConsoleZone {
     FenceIconShape(sylva_core::model::IconShape),
     /// 图标悬停效果：关闭 / 高亮 / 放大。
     FenceHoverEffect(sylva_core::model::HoverEffect),
-    /// 网格选择器：选择第 (列, 行) 个 32px 小格。
+    /// 网格选择器：选择第 (列, 行) 个小格。
     GridPicker(u32, u32),
-    /// 是否渲染该栅栏（true = 显示）。
+    /// 网格选择器：恢复自动行列（0×0）。
+    GridResetAuto,
+    /// 栅栏快捷排序（名称 / 类型 / 修改时间）。
+    SortFence(sylva_core::commands::SortBy),
+    /// 桌面收件箱：是否隐藏已被其他栅栏收录的项。
+    FenceHideClassified(bool),
+    /// 折叠态下悬停标题栏自动展开。
+    FenceAutoUnfold(bool),
+    /// 是否渲染该栅栏（true = 隐藏）。
     FenceHidden(bool),
     /// 重命名当前选中的栅栏。
     RenameFence,
+    /// 折叠 / 展开当前选中的栅栏（Roll-up）。
+    ToggleFenceFold,
     /// 网格列数增量（±1；0 = 自动）。
     FenceGridCols(i32),
     /// 网格可见行数增量（±1；0 = 自动）。
@@ -229,12 +296,24 @@ pub enum ConsoleZone {
     FenceOpacity(f32),
     /// 打开系统颜色选择器自定义色调。
     FenceCustomColor,
-    /// 栅栏管理页：「添加栅栏」按钮（新建一个空白栅栏并选中）。
+    /// 栅栏管理页：「添加栅栏」按钮。
     AddFence,
-    /// 栅栏管理页：移出当前选中的栅栏。
+    /// 栅栏管理页：发起删除栅栏（进入二次确认）。
     RemoveFence,
-    /// 栅栏管理页：更改选中栅栏的存储位置（打开文件夹选择器）。
+    /// 栅栏管理页：确认删除栅栏。
+    ConfirmDeleteFence,
+    /// 栅栏管理页：取消删除栅栏。
+    CancelDeleteFence,
+    /// 栅栏管理页：清理当前栅栏的失效引用。
+    CleanInvalidRefs,
+    /// 文件夹门户：在资源管理器中打开目录。
+    OpenPortalFolder,
+    /// 文件夹门户：更改绑定目录。
     ChangeStoragePath,
+    /// 文件夹门户：解除门户链接转为普通栅栏。
+    DetachPortal,
+    /// 栅栏外观卡：将当前栅栏的视觉外观同步应用到全部栅栏。
+    ApplyAppearanceToAll,
 }
 
 /// 控制台（插件面板）的命中数据：整体矩形（窗口区域 + 命中判定范围）、
@@ -249,6 +328,20 @@ pub struct ConsoleHit {
     pub zones: Vec<(ConsoleZone, RectF)>,
 }
 
+/// 底部 toast 的命中数据：整块矩形 + 「撤销」动作矩形。
+#[derive(Debug, Clone, Copy)]
+pub struct ToastHit {
+    pub rect: RectF,
+    pub action: Option<RectF>,
+}
+
+/// 顶部全局搜索面板的命中数据：整个浮层面板 + 每行结果 `(fence, icon, rect)`。
+#[derive(Debug, Clone)]
+pub struct SearchHit {
+    pub panel: RectF,
+    pub rows: Vec<(usize, usize, RectF)>,
+}
+
 /// 命中模型：窗口区域 + 交互命中测试的数据源。
 #[derive(Debug, Clone, Default)]
 pub struct HitModel {
@@ -261,12 +354,22 @@ pub struct HitModel {
     pub edit_rect: Option<RectF>,
     /// 拖动/缩放时的对齐参考线条带（只并入窗口区域用于显示，不参与命中）。
     pub guides: Vec<RectF>,
+    /// 底部撤销 toast；None = 未显示。
+    pub toast: Option<ToastHit>,
+    /// 顶部浮层搜索面板（输入框 + 下拉列表）；None = 未开启搜索。
+    pub search: Option<SearchHit>,
+    /// 是否锁定所有栅栏位置与尺寸（true 时禁止拖动/缩放栅栏本体，图标与点击不受影响）。
+    pub lock_fences: bool,
 }
 
 impl HitModel {
     /// 是否没有任何可交互/可绘制内容（空区域判定用）。
     pub fn is_empty(&self) -> bool {
-        self.fences.is_empty() && self.console.is_none() && self.edit_rect.is_none()
+        self.fences.is_empty()
+            && self.console.is_none()
+            && self.edit_rect.is_none()
+            && self.toast.is_none()
+            && self.search.is_none()
     }
 }
 
@@ -307,11 +410,12 @@ pub enum OverlayEvent {
     /// 双击栅栏内的图标。
     IconDoubleClicked { fence: usize, icon: usize },
     /// 单击栅栏内的图标（按下+松开且位移很小）：用于选中高亮，如资源管理器。
-    /// `ctrl` = 是否按住 Ctrl（按住时切换该图标的选择状态，实现不连续多选）。
+    /// `ctrl` = 切换多选，`shift` = 连续范围多选。
     IconClicked {
         fence: usize,
         icon: usize,
         ctrl: bool,
+        shift: bool,
     },
     /// 图标被拖出栅栏（位移超过阈值）：App 解析路径并调用 OLE `SHDoDragDrop`。
     IconDragOut { fence: usize, icon: usize },
@@ -381,6 +485,7 @@ pub enum OverlayEvent {
     FilesDropped {
         fence: usize,
         paths: Vec<String>,
+        rejected: Vec<DropRejection>,
         effect: DropEffect,
     },
     /// OLE 拖放悬停：目标栅栏与当前放置效果（None = 光标不在栅栏/数据不支持）。
@@ -419,9 +524,26 @@ pub enum OverlayEvent {
     ConsoleToggle,
     /// 全局热键 Ctrl+Alt+H / 托盘菜单：隐藏或恢复全部栅栏视觉。
     QuickHideToggle,
-    /// 键盘按下（overlay 获得焦点时）：`vk` 虚拟键码，`ctrl` 是否按住 Ctrl。
+    /// 全局热键（默认 Ctrl+Alt+F）：打开/关闭全局图标搜索条。
+    SearchToggle,
+    /// 点击全局搜索下拉列表中的某一项（直接打开并关闭搜索）。
+    SearchResultClick { fence: usize, icon: usize },
+    /// 光标悬停在全局搜索下拉列表的某一行（None = 移出列表）。
+    SearchResultHover { index: Option<usize> },
+    /// 折叠栅栏悬停展开/卷回延迟定时器到期。
+    PeekTimer,
+    /// 点击底部 toast 的「撤销」动作。
+    ToastAction,
+    /// toast 3s 定时器到期：清除 toast 并重绘。
+    ToastExpired,
+    /// 键盘按下（overlay 获得焦点时）：`vk` 虚拟键码与修饰键状态。
     /// 文本字符走 `Char`（经 TranslateMessage 转换）。
-    KeyDown { vk: u32, ctrl: bool },
+    KeyDown {
+        vk: u32,
+        ctrl: bool,
+        shift: bool,
+        alt: bool,
+    },
     /// 文本字符（非 IME 合成路径的普通输入）。
     Char { ch: u16 },
     /// IME 开始合成。
@@ -434,6 +556,10 @@ pub enum OverlayEvent {
     ImeEnd,
     /// overlay 失去键盘焦点（内联编辑应取消聚焦但不丢文本）。
     OverlayFocusLost,
+    /// 桌面目录变动监听：收件箱需要重新镜像（具体差异由 App 计算）。
+    DesktopChanged,
+    /// 后台周期同步完成：主线程应用结构化差异。
+    SyncDiff(Box<SyncDiff>),
     /// 定时器周期触发：App 检查内部库文件夹，删除的库文件对应栅栏项同步移除。
     SyncLibrary,
     /// 动画定时器触发（ANIM_TIMER，16ms）：App 推进控制台面板/待办行动画。
@@ -459,10 +585,14 @@ pub enum OverlayEvent {
         from: usize,
         to: usize,
     },
-    /// 系统注销/关机（`WM_QUERYENDSESSION`）：App 立即恢复真实桌面图标。
+    /// 系统注销/关机（`WM_QUERYENDSESSION` / `WM_ENDSESSION`）：App 立即恢复真实桌面图标。
     SystemShutdown,
     /// 栅栏模式下右键桌面空白处：App 弹出“新建栅栏”菜单。
     DesktopMenu,
+    /// 栅栏模式下双击桌面空白处：App 切换 Quick Hide。
+    DesktopDoubleClick,
+    /// 系统深/浅色主题变化（`WM_SETTINGCHANGE`）：App 重新计算主题 Token 并重绘。
+    SystemThemeChanged,
 }
 
 /// 拖拽会话（按下到松开之间持续有效）。
@@ -478,6 +608,9 @@ struct DragState {
     pressed_icon: Option<usize>,
     /// 按下时是否按住 Ctrl（单击时决定「切换选择」还是「单选」）。
     ctrl: bool,
+    /// 本次拖拽是否已越过阈值并实际发出过 `FenceMove` / `FenceResize`：
+    /// 保证纯单击手抖不会弹出参考线，且一旦发出过移动/缩放，松手必发 `FenceDragEnd` 清除参考线。
+    moved: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -514,18 +647,19 @@ struct WindowState {
     hovered: Option<(usize, Option<usize>)>,
     /// 当前悬停的控制台控件（仅在变化时上报 ConsoleHover 事件）。
     console_hovered: Option<ConsoleZone>,
+    /// 当前悬停的全局搜索下拉结果行下标。
+    search_hovered: Option<usize>,
     /// 上次上报的光标位置（仅位置变化才发 CursorMove，避免无谓重绘）。
     last_cursor: Option<(f32, f32)>,
     /// 是否已安排“延迟拖出”定时器（避免每次鼠标移动都重置计时）。
     drag_out_timer: bool,
-    /// 是否启用桌面空白右键钩子；Sylva 子菜单常驻，不随栅栏/原始桌面模式切换。
-    desktop_menu_enabled: bool,
-    /// 上次 SetWindowRgn 的区域句柄：区域几何未变时跳过 SetWindowRgn。
-    ///
-    /// SetWindowRgn 会使窗口无效并触发整窗重绘/重合成（即使区域完全相同），
-    /// Dock 存在时光标移动每次都会 set_model 到这里——反复调用造成无谓 CPU 与
-    /// 边缘重绘抖动。区域句柄所有权归窗口（系统释放），此处仅保存引用用于 EqualRgn。
-    last_region: Option<HRGN>,
+    /// 当前是否正在显示可自动关闭的 toast。
+    toast_active: bool,
+    /// 光标当前是否悬停在 toast 上（悬停暂停倒计时，离开恢复）。
+    toast_hovered: bool,
+    /// 上次 SetWindowRgn 的矩形快照：区域几何未变时跳过 SetWindowRgn，
+    /// 不对系统已接管的旧 `HRGN` 调用 `EqualRgn`。
+    last_region_rects: Vec<(i32, i32, i32, i32)>,
     /// App 层事件处理器；返回新的命中模型以同步区域与命中数据。
     ///
     /// 返回 `None` 表示丢弃本事件、保持当前命中模型：App 在模态菜单 / 属性页等
@@ -549,6 +683,8 @@ pub struct OverlayWindow {
     /// 覆盖的虚拟屏幕尺寸（物理像素）。
     pub width: u32,
     pub height: u32,
+    /// 是否因桌面目标层嵌入失败而降级为普通悬浮窗（供控制中心诊断页查询）。
+    degraded: bool,
     state: *mut WindowState,
     /// 低层鼠标钩子（桌面空白处右键）；Drop 时解除。
     mouse_hook: Option<HHOOK>,
@@ -573,23 +709,43 @@ impl OverlayWindow {
         }
     }
 
-    /// 在桌面壳层下创建覆盖整个虚拟屏幕的 overlay 窗口。
+    /// 创建 overlay：优先嵌入桌面目标层；失败最多重试 3 次，仍失败则降级为普通悬浮窗。
     pub fn create(parent: HWND) -> Result<Self> {
+        let mut last_err = None;
+        if !parent.is_invalid() {
+            for attempt in 0..=3 {
+                match Self::create_with_parent(parent, false) {
+                    Ok(window) => {
+                        if attempt > 0 {
+                            tracing::warn!(attempt, "overlay 重试后成功嵌入桌面层");
+                        }
+                        return Ok(window);
+                    }
+                    Err(err) => {
+                        tracing::warn!(attempt, %err, "overlay 嵌桌面层失败，准备重试");
+                        last_err = Some(err);
+                    }
+                }
+            }
+        }
+        tracing::warn!(error = ?last_err, "overlay 嵌入目标层失败，降级为普通悬浮窗");
+        Self::create_with_parent(HWND::default(), true)
+    }
+
+    /// 是否处于降级悬浮窗状态（需求 §4.1：桌面接管状态可独立查询）。
+    pub fn is_degraded(&self) -> bool {
+        self.degraded
+    }
+
+    /// 在桌面壳层下创建覆盖整个虚拟屏幕的 overlay 窗口。
+    fn create_with_parent(parent: HWND, degraded: bool) -> Result<Self> {
         let hmodule = unsafe { GetModuleHandleW(None)? };
         let hinstance = HINSTANCE(hmodule.0);
         ensure_class(hinstance);
 
         let (vx, vy, vw, vh) = virtual_screen();
 
-        // 窗口直接定位在虚拟屏原点 (vx, vy)：客户端 (0,0) = 虚拟屏 (0,0)，栅栏的
-        // 虚拟屏幕坐标即可直接作为客户端坐标绘制/命中，无需任何换算。
-        // 旧版减去 `parent_rect.left/top` 会把窗口挪偏——单屏下 (0,0) 减了无感，
-        // 副屏在主屏左/上（vx/vy≠0）时窗口与合成器坐标同时错位，正是多屏栅栏位置
-        // 错乱、模糊栅栏对不上边框的根因之一。这里只保留父窗口的 z 序/所有权关系。
-
-        // 编辑框暗色背景画刷（重命名/待办输入共用），与玻璃卡片面板填充色完全一致
-        // （面板填充 [0.062,0.086,0.133]≈RGB(16,22,34)），输入框与面板无缝一体，
-        // 不再是一块突兀的深色方块；失败时退回空刷，编辑框用系统默认白底。
+        // 编辑框暗色背景画刷（重命名/待办输入共用），与玻璃卡片面板填充色一致。
         let edit_brush = unsafe { CreateSolidBrush(COLORREF(0x00_22_16_10)) }; // RGB(16,22,34)
         let state = Box::new(WindowState {
             model: HitModel::default(),
@@ -597,44 +753,80 @@ impl OverlayWindow {
             drag: None,
             hovered: None,
             console_hovered: None,
+            search_hovered: None,
             last_cursor: None,
             drag_out_timer: false,
-            desktop_menu_enabled: true,
-            last_region: None,
+            toast_active: false,
+            toast_hovered: false,
+            last_region_rects: Vec::new(),
             handler: None,
             edit_brush,
         });
         let state_ptr = Box::into_raw(state);
 
-        let hwnd = unsafe {
+        let parent_opt = (!parent.is_invalid()).then_some(parent);
+        let hwnd = match unsafe {
             CreateWindowExW(
-                // `WS_EX_NOACTIVATE`：点击栅栏/小组件不激活窗口、不把桌面壳层提到
-                // 应用之上（桌面层级永远在正常应用下面）。键盘输入走隐藏焦点代理。
-                // `WS_EX_TOOLWINDOW`：不进任务栏/Alt+Tab——日常入口是托盘图标
-                // （默认折叠在通知区隐藏图标里），右键托盘即「Sylva 控制中心」。
-                // `WS_EX_NOREDIRECTIONBITMAP`：无重定向位图——WinRT 合成器直连窗口
-                // （CreateDesktopWindowTarget 要求），且 BackdropBrush 才能采样到
-                // 窗口背后真实的桌面（真·实时模糊的前置）。
                 WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
                 PCWSTR(wide(CLASS_NAME).as_ptr()),
-                // 窗口标题：任务栏按钮/悬停提示显示「Sylva」（留空会退回进程名 sylva.exe）
                 PCWSTR(wide("Sylva").as_ptr()),
                 WS_POPUP,
                 vx,
                 vy,
                 vw,
                 vh,
-                Some(parent),
+                parent_opt,
                 None,
                 Some(hinstance),
                 Some(state_ptr as *const core::ffi::c_void),
-            )?
+            )
+        } {
+            Ok(h) => h,
+            Err(e) => {
+                // 创建失败时立刻回收 state 与画刷，避免重试循环泄漏。
+                unsafe {
+                    let st = Box::from_raw(state_ptr);
+                    if !st.edit_brush.0.is_null() {
+                        let _ = DeleteObject(st.edit_brush.into());
+                    }
+                }
+                return Err(e);
+            }
         };
+
+        // 隐藏焦点代理先于托盘/热键创建，失败时只需销毁 hwnd + state，不会残留托盘与热键。
+        ensure_proxy_class(hinstance);
+        let proxy = match unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                PCWSTR(wide(PROXY_CLASS).as_ptr()),
+                PCWSTR(wide("SylvaFocusProxy").as_ptr()),
+                WS_POPUP,
+                -32000,
+                -32000,
+                1,
+                1,
+                None,
+                None,
+                Some(hinstance),
+                None,
+            )
+        } {
+            Ok(p) => p,
+            Err(e) => {
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                    let st = Box::from_raw(state_ptr);
+                    if !st.edit_brush.0.is_null() {
+                        let _ = DeleteObject(st.edit_brush.into());
+                    }
+                }
+                return Err(e);
+            }
+        };
+
         // 创建完成、消息泵启动前写入状态，wnd_proc 从此刻起可安全读取
         unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize) };
-        // 显式设置任务栏/Alt+Tab 图标（大+小），确保运行中的任务栏按钮显示 Sylva 图标。
-        // LoadIconW 返回共享句柄，无需释放；资源缺失时返回空图标，WM_SETICON 接受空值
-        // 并退回默认图标，不会出错。
         let hicon = app_icon(hinstance);
         unsafe {
             let _ = SendMessageW(
@@ -651,8 +843,7 @@ impl OverlayWindow {
             );
         }
 
-        // 托盘图标（通知区，默认折叠在「隐藏的图标」里）：右键 = 控制中心菜单，
-        // 双击 = 切换控制中心开合。日常入口不再占任务栏按钮。
+        // 托盘图标（通知区）：右键 = 控制中心菜单，双击 = 切换控制中心开合。
         let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
         nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
         nid.hWnd = hwnd;
@@ -666,21 +857,18 @@ impl OverlayWindow {
         }
         let _ = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) };
 
-        // 立即用一个空区域：首个栅栏命中模型到来之前，整个窗口对鼠标不可见，
-        // 不会出现「全屏死区」。首个模型到达后区域会被替换为栅栏并集。
         let empty = unsafe { CreateRectRgn(0, 0, 0, 0) };
         unsafe { SetWindowRgn(hwnd, Some(empty), false) };
 
-        // 全局退出热键（Ctrl+Shift+F10）：绑定到 overlay 窗口，主线程处理 WM_HOTKEY
+        // 全局热键：默认注册，后续可由 App 按 `AppSettings.hotkeys` 动态重绑。
         let _ = unsafe {
             RegisterHotKey(
                 Some(hwnd),
                 QUIT_HOTKEY_ID,
                 MOD_CONTROL | MOD_SHIFT,
-                VK_F10.0 as u32, // VIRTUAL_KEY 是 u16 newtype，转 u32
+                VK_F10.0 as u32,
             )
         };
-        // 控制台开关热键（Ctrl+Alt+T）：切换插件面板
         let _ = unsafe {
             RegisterHotKey(
                 Some(hwnd),
@@ -689,7 +877,6 @@ impl OverlayWindow {
                 b'T' as u32,
             )
         };
-        // Quick hide（Ctrl+Alt+H）：隐藏全部栅栏与桌面图标视觉，再按恢复。
         let _ = unsafe {
             RegisterHotKey(
                 Some(hwnd),
@@ -699,42 +886,19 @@ impl OverlayWindow {
             )
         };
         let _shown = unsafe { ShowWindow(hwnd, SW_SHOWNA) };
-
-        // 隐藏焦点代理：独立顶层窗口（离屏 1×1，不进任务栏），只负责让进程成为前台，
-        // 键盘焦点仍给 overlay（NOACTIVATE 本体不会因点击被激活/提层）。
-        ensure_proxy_class(hinstance);
-        let proxy = unsafe {
-            CreateWindowExW(
-                WS_EX_TOOLWINDOW,
-                PCWSTR(wide(PROXY_CLASS).as_ptr()),
-                PCWSTR(wide("SylvaFocusProxy").as_ptr()),
-                WS_POPUP,
-                -32000,
-                -32000,
-                1,
-                1,
-                None,
-                None,
-                Some(hinstance),
-                None,
-            )?
-        };
         unsafe {
             let _ = ShowWindow(proxy, SW_SHOWNOACTIVATE);
         }
 
-        // 低层鼠标钩子：栅栏模式下右键桌面空白处 → 弹出 Sylva 的“新建栅栏”菜单。
-        // 只拦截“光标下是桌面窗口且不在栅栏/控制台上”的右键；其它应用/任务栏不受影响。
-        let _ = DESKTOP_HOOK_HWND.set(hwnd.0 as isize);
+        // 低层鼠标钩子：使用原子变量保存句柄与开关，绝不在钩子内解引用 WindowState。
+        DESKTOP_HOOK_HWND.store(hwnd.0 as isize, Ordering::Release);
+        DESKTOP_MENU_ENABLED.store(true, Ordering::Release);
         let mouse_hook =
             unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(desktop_mouse_hook), Some(hinstance), 0) }
                 .ok();
         if mouse_hook.is_none() {
             tracing::warn!("桌面空白处右键菜单钩子安装失败；仍可从托盘/栅栏右键添加栅栏");
         }
-
-        // OLE 拖放目标由 App 通过 `sylva_shell::drag::register` 注册（需求 §4.2）：
-        // 单 overlay + 按栅栏命中矩形分发；不再使用 WM_DROPFILES。
 
         // 库同步定时器：周期触发 `SyncLibrary`（见 `WM_TIMER` 处理）
         let _ = unsafe { SetTimer(Some(hwnd), SYNC_LIBRARY_TIMER, SYNC_LIBRARY_MS, None) };
@@ -746,6 +910,7 @@ impl OverlayWindow {
             y: vy,
             width: vw as u32,
             height: vh as u32,
+            degraded,
             state: state_ptr,
             mouse_hook,
         })
@@ -755,19 +920,75 @@ impl OverlayWindow {
     pub fn set_model(&self, model: HitModel) {
         let state = unsafe { &mut *self.state };
         state.model = model;
-        apply_region(self.hwnd, &state.model, &mut state.last_region);
+        apply_region(self.hwnd, &state.model, &mut state.last_region_rects);
     }
 
     /// 控制桌面右键钩子是否生效。保留开关用于诊断/异常场景；正常运行时始终开启，
     /// 菜单本身仍保留 Windows 原始项。
     pub fn set_desktop_menu_enabled(&self, enabled: bool) {
-        unsafe { (&mut *self.state).desktop_menu_enabled = enabled };
+        DESKTOP_MENU_ENABLED.store(enabled, Ordering::Release);
+    }
+
+    /// 控制“双击桌面空白处切换 Quick Hide”钩子开关（仅栅栏模式下启用，原始桌面下关闭避免误触真实图标）。
+    pub fn set_double_click_hide_enabled(&self, enabled: bool) {
+        DOUBLE_CLICK_HIDE_ENABLED.store(enabled, Ordering::Release);
+        if !enabled {
+            LAST_DESK_CLICK_MS.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// 安排折叠栅栏悬停自动展开/卷回的一次性定时器。
+    pub fn schedule_peek_timer(&self, ms: u32) {
+        unsafe {
+            let _ = SetTimer(Some(self.hwnd), PEEK_UNFOLD_TIMER, ms, None);
+        }
+    }
+
+    /// 取消折叠栅栏悬停定时器。
+    pub fn cancel_peek_timer(&self) {
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), PEEK_UNFOLD_TIMER);
+        }
+    }
+
+    /// 动态重绑全局热键：先注销旧热键再按 `(id, mods, vk)` 重新注册，返回注册失败（冲突）的 ID 列表。
+    pub fn rebind_hotkeys(&self, bindings: &[(i32, u32, u32)]) -> Vec<i32> {
+        let mut failed = Vec::new();
+        for &(id, _, _) in bindings {
+            unsafe {
+                let _ = UnregisterHotKey(Some(self.hwnd), id);
+            }
+        }
+        for &(id, mods, vk) in bindings {
+            let ok =
+                unsafe { RegisterHotKey(Some(self.hwnd), id, HOT_KEY_MODIFIERS(mods), vk).is_ok() };
+            if !ok {
+                failed.push(id);
+            }
+        }
+        failed
     }
 
     /// 设置用户交互事件处理器。回调返回新的命中模型（由 App 根据新布局生成），
     /// overlay 随即更新命中数据与窗口区域。
     pub fn set_event_handler(&self, handler: Box<dyn FnMut(OverlayEvent) -> Option<HitModel>>) {
         unsafe { &mut *self.state }.handler = Some(handler);
+    }
+
+    /// 启用/重置 toast 自动消失定时器；`active = false` 时停表。
+    pub fn set_toast_timer(&self, active: bool) {
+        let state = unsafe { &mut *self.state };
+        state.toast_active = active;
+        if !active {
+            state.toast_hovered = false;
+        }
+        unsafe {
+            if active && !state.toast_hovered {
+                let _ = SetTimer(Some(self.hwnd), TOAST_TIMER, TOAST_MS, None);
+            } else {
+                let _ = KillTimer(Some(self.hwnd), TOAST_TIMER);
+            }
+        }
     }
 
     /// 启用/停用动画定时器（16ms 触发一次 `AnimTick`）。
@@ -808,26 +1029,37 @@ impl OverlayWindow {
 
 impl Drop for OverlayWindow {
     fn drop(&mut self) {
-        // 先销毁窗口（同步触发 WM_DESTROY 及后续消息），再回收状态，
-        // 避免窗口销毁期间 wnd_proc 引用已释放的内存。
+        // 先解除低层鼠标钩子并清空全局句柄，避免销毁期间再入。
+        DESKTOP_HOOK_HWND.store(0, Ordering::Release);
         if let Some(hook) = self.mouse_hook {
             unsafe {
                 let _ = UnhookWindowsHookEx(hook);
             }
         }
         unsafe {
+            let _ = UnregisterHotKey(Some(self.hwnd), QUIT_HOTKEY_ID);
+            let _ = UnregisterHotKey(Some(self.hwnd), CONSOLE_HOTKEY_ID);
+            let _ = UnregisterHotKey(Some(self.hwnd), QUICK_HIDE_HOTKEY_ID);
+            let _ = UnregisterHotKey(Some(self.hwnd), SEARCH_HOTKEY_ID);
             let _ = KillTimer(Some(self.hwnd), SYNC_LIBRARY_TIMER);
             let _ = KillTimer(Some(self.hwnd), ANIM_TIMER);
             let _ = KillTimer(Some(self.hwnd), DRAG_OUT_TIMER);
+            let _ = KillTimer(Some(self.hwnd), TOAST_TIMER);
+            let _ = KillTimer(Some(self.hwnd), PEEK_UNFOLD_TIMER);
         }
-        let _ = unsafe { DestroyWindow(self.hwnd) };
-        let _ = unsafe { DestroyWindow(self.proxy) };
-        // 移除托盘图标
+        // 在 DestroyWindow 之前先释放事件处理器（其持有 Runtime → DropHandle / Compositor），
+        // 确保 RevokeDragDrop 与 DComp Target 都在 hwnd 仍有效时执行。
+        unsafe {
+            let _ = (*self.state).handler.take();
+        }
+        // 移除托盘图标（在窗口销毁前移除更干净）
         let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
         nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
         nid.hWnd = self.hwnd;
         nid.uID = TRAY_ID;
         let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &nid) };
+        let _ = unsafe { DestroyWindow(self.hwnd) };
+        let _ = unsafe { DestroyWindow(self.proxy) };
         unsafe {
             let st = Box::from_raw(self.state);
             if !st.edit_brush.0.is_null() {
@@ -911,173 +1143,153 @@ unsafe extern "system" fn proxy_proc(
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
-/// 把命中模型的栅栏矩形并集设为窗口区域。区域外：
-/// - 点击/命中直接落到下方窗口（点击穿透的关键）；
-/// - 该区域同时限制窗口的可视范围——场景恰好只画这些栅栏，无可见裁剪。
+/// 把命中模型的栅栏矩形并集设为窗口区域。区域外点击穿透。
 ///
-/// `SetWindowRgn` 接管区域所有权：旧区域由系统自动释放，新建的区域交给窗口后
-/// 不可再手动删除；中间产生的单矩形区域在合并进结果后立即删除。
-///
-/// `cached` 保存上次交给窗口的区域句柄（所有权在窗口）。区域几何与上次完全相同时
-/// 直接跳过 SetWindowRgn——该调用会让窗口失效、强制重绘/重合成，悬停/光标移动期间
-/// 区域几乎总是不变，反复调用只会增加 CPU 与重绘抖动（Dock 场景尤其明显）。
-fn apply_region(hwnd: HWND, model: &HitModel, cached: &mut Option<HRGN>) {
-    // 空模型也必须设置区域：Quick hide / 所有栅栏关闭时，旧区域若保留，
-    // 窗口仍会拦截鼠标，桌面看起来「点不动」。空区域 = 完全穿透。
-    let rgn = build_region(model).unwrap_or_else(|| unsafe { CreateRectRgn(0, 0, 0, 0) });
-    if let Some(prev) = cached {
-        unsafe {
-            if EqualRgn(*prev, rgn) == TRUE {
-                // 区域没变：丢弃新句柄，保留旧句柄（仍归窗口所有，系统管理释放）。
-                let _ = DeleteObject(rgn.into());
-                return;
-            }
-        }
+/// 使用矩形整数快照判等，避免对已交给系统的旧 `HRGN` 调用 `EqualRgn`。
+fn apply_region(hwnd: HWND, model: &HitModel, cached: &mut Vec<(i32, i32, i32, i32)>) {
+    let rects = collect_region_rects(model);
+    if *cached == rects {
+        return;
     }
+    let rgn =
+        build_region_from_rects(&rects).unwrap_or_else(|| unsafe { CreateRectRgn(0, 0, 0, 0) });
     unsafe { SetWindowRgn(hwnd, Some(rgn), true) };
-    *cached = Some(rgn);
+    *cached = rects;
 }
 
-/// 把全部栅栏矩形 + 侧边栏工具提示 + 内联编辑框 + 控制台面板合并成一个区域
-/// （RGN_OR 并集）。无有效矩形时返回 None。
-fn build_region(model: &HitModel) -> Option<HRGN> {
-    let mut acc: Option<HRGN> = None;
+/// 收集构成窗口区域的全部非空整数矩形列表。
+fn collect_region_rects(model: &HitModel) -> Vec<(i32, i32, i32, i32)> {
+    let mut out = Vec::new();
+    let mut push = |r: RectF| {
+        let x1 = r.x as i32;
+        let y1 = r.y as i32;
+        let x2 = (r.x + r.w) as i32;
+        let y2 = (r.y + r.h) as i32;
+        if x2 > x1 && y2 > y1 {
+            out.push((x1, y1, x2, y2));
+        }
+    };
     for f in &model.fences {
-        // 边框/抗锯齿会比栅栏矩形多出约 1~2px；区域只给 body 时左侧描边可能被
-        // SetWindowRgn 裁掉。向外扩 2px（透明像素，不影响内容/命中语义）。
-        add_rect(
-            &mut acc,
-            RectF {
-                x: f.body.x - 2.0,
-                y: f.body.y - 2.0,
-                w: f.body.w + 4.0,
-                h: f.body.h + 4.0,
-            },
-        );
+        push(RectF {
+            x: f.body.x - 2.0,
+            y: f.body.y - 2.0,
+            w: f.body.w + 4.0,
+            h: f.body.h + 4.0,
+        });
         if let Some(tt) = f.tooltip {
-            add_rect(&mut acc, tt);
+            push(tt);
         }
     }
-    // 编辑框可能伸出栅栏（如侧边栏贴边时的旁侧编辑框）：并入区域，
-    // 否则框内点击穿透到桌面、光标定位收不到。
     if let Some(er) = model.edit_rect {
-        add_rect(&mut acc, er);
+        push(er);
     }
     if let Some(c) = &model.console {
-        add_rect(&mut acc, c.rect);
+        push(c.rect);
     }
-    // 对齐参考线可能伸到所有栅栏之外：并入区域，否则会被窗口区域裁成一段。
+    if let Some(t) = &model.toast {
+        push(t.rect);
+    }
+    if let Some(s) = &model.search {
+        push(s.panel);
+    }
     for g in &model.guides {
-        add_rect(&mut acc, *g);
+        push(*g);
+    }
+    out
+}
+
+fn build_region_from_rects(rects: &[(i32, i32, i32, i32)]) -> Option<HRGN> {
+    let mut acc: Option<HRGN> = None;
+    for &(x1, y1, x2, y2) in rects {
+        let rect = unsafe { CreateRectRgn(x1, y1, x2, y2) };
+        match acc {
+            None => acc = Some(rect),
+            Some(dst) => {
+                unsafe { CombineRgn(Some(dst), Some(dst), Some(rect), RGN_OR) };
+                unsafe {
+                    let _ = DeleteObject(rect.into());
+                }
+            }
+        }
     }
     acc
 }
 
-/// 把一个矩形并入区域（并集）。零尺寸矩形跳过；中间单矩形区域用完即删。
-fn add_rect(acc: &mut Option<HRGN>, r: RectF) {
-    let x1 = r.x as i32;
-    let y1 = r.y as i32;
-    let x2 = (r.x + r.w) as i32;
-    let y2 = (r.y + r.h) as i32;
-    if x2 <= x1 || y2 <= y1 {
-        return;
-    }
-    let rect = unsafe { CreateRectRgn(x1, y1, x2, y2) };
-    match acc {
-        None => *acc = Some(rect),
-        Some(dst) => {
-            unsafe { CombineRgn(Some(*dst), Some(*dst), Some(rect), RGN_OR) };
-            unsafe {
-                let _ = DeleteObject(rect.into());
-            }
-        }
-    }
+/// 把全部栅栏矩形 + 侧边栏工具提示 + 内联编辑框 + 控制台面板合并成一个区域（供测试复用）。
+#[cfg(test)]
+fn build_region(model: &HitModel) -> Option<HRGN> {
+    build_region_from_rects(&collect_region_rects(model))
 }
 
-/// 低层鼠标钩子：只在栅栏模式下拦截“桌面空白处右键”，弹出 Sylva 的新建栅栏菜单。
+/// 低层鼠标钩子：只在右键真正落在桌面背景（Progman / Explorer 顶层 WorkerW）时拦截，
+/// 弹出保留 Windows 原始项的桌面菜单 + Sylva 子菜单。
 ///
-/// 不拦截：
-/// - 栅栏/控制台内部的右键（交给 overlay 自己的菜单）；
-/// - 其它应用、任务栏、托盘。
-///   Sylva 子菜单常驻，原始桌面模式 / Quick hide 下同样保留 Windows 原始菜单。
+/// 安全保证：
+/// - 绝不在钩子内解引用 `GWLP_USERDATA`（彻底消除与 `wnd_proc`/模态循环的 `&mut WindowState` 别名 UB）；
+/// - 严格通过 `sylva_shell::takeover::is_desktop_background_hwnd` 验证顶层根窗口为 Progman 或 Explorer WorkerW，
+///   不拦截资源管理器、任务管理器、7-Zip、对话框等任何第三方应用的 `SysListView32`；
+/// - 光标在栅栏/控制中心/toast 上时，`WindowFromPoint` 返回 `SylvaOverlay`，自然被放行给 overlay 处理。
 unsafe extern "system" fn desktop_mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let msg = wparam.0 as u32;
-    if code == HC_ACTION as i32 && (msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP) {
-        let Some(hwnd) = DESKTOP_HOOK_HWND.get().map(|v| HWND(*v as *mut _)) else {
-            return unsafe { CallNextHookEx(None, code, wparam, lparam) };
-        };
+    if code == HC_ACTION as i32 {
+        let raw_hwnd = DESKTOP_HOOK_HWND.load(Ordering::Acquire);
+        let hwnd = HWND(raw_hwnd as *mut _);
         if !hwnd.is_invalid() {
-            let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState;
-            if !ptr.is_null() {
-                let state = unsafe { &mut *ptr };
-                if state.desktop_menu_enabled {
-                    let info = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
-                    let (mx, my) = screen_to_client(info.pt, state.origin);
-                    let over_console = state
-                        .model
-                        .console
-                        .as_ref()
-                        .map(|c| c.rect.contains(mx, my))
-                        .unwrap_or(false);
-                    let over_fence = state.model.fences.iter().any(|f| f.body.contains(mx, my));
-                    if !over_console && !over_fence && is_desktop_point(info.pt) {
-                        // 按下与松开都吞掉，避免 Explorer 桌面自己的菜单/跟踪状态。
-                        if msg == WM_RBUTTONUP {
-                            unsafe {
-                                let _ = PostMessageW(
-                                    Some(hwnd),
-                                    WM_SYLVA_DESKTOP_MENU,
-                                    WPARAM(0),
-                                    LPARAM(0),
-                                );
-                            }
+            if (msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP)
+                && DESKTOP_MENU_ENABLED.load(Ordering::Acquire)
+            {
+                let info = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
+                let target = unsafe { WindowFromPoint(info.pt) };
+                if target != hwnd && sylva_shell::takeover::is_desktop_background_hwnd(target) {
+                    if msg == WM_RBUTTONUP {
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(hwnd),
+                                WM_SYLVA_DESKTOP_MENU,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
                         }
-                        return LRESULT(1);
                     }
+                    return LRESULT(1);
+                }
+            } else if msg == WM_LBUTTONDOWN && DOUBLE_CLICK_HIDE_ENABLED.load(Ordering::Acquire) {
+                let info = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
+                let target = unsafe { WindowFromPoint(info.pt) };
+                if target != hwnd && sylva_shell::takeover::is_desktop_background_hwnd(target) {
+                    let now = info.time.max(1);
+                    let prev = LAST_DESK_CLICK_MS.load(Ordering::Relaxed);
+                    let prev_x = LAST_DESK_CLICK_X.load(Ordering::Relaxed);
+                    let prev_y = LAST_DESK_CLICK_Y.load(Ordering::Relaxed);
+                    let max_dt = unsafe { GetDoubleClickTime() }.max(200);
+                    let max_dx = (unsafe { GetSystemMetrics(SM_CXDOUBLECLK) } / 2).max(4);
+                    let max_dy = (unsafe { GetSystemMetrics(SM_CYDOUBLECLK) } / 2).max(4);
+                    if prev != 0
+                        && now.wrapping_sub(prev) <= max_dt
+                        && (info.pt.x - prev_x).abs() <= max_dx
+                        && (info.pt.y - prev_y).abs() <= max_dy
+                    {
+                        LAST_DESK_CLICK_MS.store(0, Ordering::Relaxed);
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(hwnd),
+                                WM_SYLVA_DESKTOP_DBLCLICK,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    } else {
+                        LAST_DESK_CLICK_MS.store(now, Ordering::Relaxed);
+                        LAST_DESK_CLICK_X.store(info.pt.x, Ordering::Relaxed);
+                        LAST_DESK_CLICK_Y.store(info.pt.y, Ordering::Relaxed);
+                    }
+                } else {
+                    LAST_DESK_CLICK_MS.store(0, Ordering::Relaxed);
                 }
             }
         }
     }
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
-}
-
-/// 屏幕点下是否为桌面窗口（Progman/WorkerW/DefView/ListView 及其祖先）。
-fn is_desktop_point(pt: POINT) -> bool {
-    let mut hwnd = unsafe { WindowFromPoint(pt) };
-    if hwnd.is_invalid() {
-        return false;
-    }
-    // overlay 自己的区域（栅栏/工具提示/编辑框）由 overlay 处理，不能当成桌面。
-    if class_name_of(hwnd)
-        .map(|c| c.starts_with("Sylva"))
-        .unwrap_or(false)
-    {
-        return false;
-    }
-    for _ in 0..4 {
-        if let Some(class) = class_name_of(hwnd)
-            && matches!(
-                class.as_str(),
-                "Progman" | "WorkerW" | "SHELLDLL_DefView" | "SysListView32"
-            )
-        {
-            return true;
-        }
-        match unsafe { GetParent(hwnd) } {
-            Ok(parent) if !parent.is_invalid() => hwnd = parent,
-            _ => break,
-        }
-    }
-    false
-}
-
-fn class_name_of(hwnd: HWND) -> Option<String> {
-    let mut buf = [0u16; 64];
-    let n = unsafe { GetClassNameW(hwnd, &mut buf) };
-    if n <= 0 {
-        return None;
-    }
-    Some(String::from_utf16_lossy(&buf[..n as usize]))
 }
 
 unsafe extern "system" fn wnd_proc(
@@ -1098,7 +1310,7 @@ unsafe extern "system" fn wnd_proc(
         }
         // 合成器接管绘制，擦除由合成器完成
         WM_ERASEBKGND => LRESULT(1),
-        // 边缘/角标缩放光标：像普通窗口一样给拖拽手势反馈
+        // 边缘/角标缩放光标：像普通窗口一样给拖拽手势反馈（减去虚拟屏原点以兼容多屏负坐标）
         WM_SETCURSOR => {
             let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState;
             if ptr.is_null() {
@@ -1109,14 +1321,14 @@ unsafe extern "system" fn wnd_proc(
             unsafe {
                 let _ = GetCursorPos(&mut pt);
             }
-            let cur = cursor_at(&state.model, pt.x as f32, pt.y as f32);
+            let (cx, cy) = screen_to_client(pt, state.origin);
+            let cur = cursor_at(&state.model, cx, cy);
             unsafe {
                 let _ = SetCursor(Some(cur));
             }
             LRESULT(1)
         }
-        // 滚轮滚动：消息发给光标下的窗口（焦点窗口在别的线程时系统自动重定向）。
-        // 高字是有符号滚轮刻度（WHEEL_DELTA=120 一格）。滚到栅栏/滚动条上才滚动。
+        // 滚轮滚动：控制台 / toast 优先，其次顶层栅栏（逆序匹配）。
         WM_MOUSEWHEEL => {
             let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState;
             if ptr.is_null() {
@@ -1130,7 +1342,14 @@ unsafe extern "system" fn wnd_proc(
             let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
             if delta != 0 {
                 let (px, py) = screen_to_client(pt, state.origin);
-                // 控制台面板优先：滚轮滚动待办列表
+                if state
+                    .model
+                    .toast
+                    .as_ref()
+                    .is_some_and(|t| t.rect.contains(px, py))
+                {
+                    return LRESULT(0);
+                }
                 if let Some(c) = &state.model.console
                     && c.rect.contains(px, py)
                 {
@@ -1144,12 +1363,50 @@ unsafe extern "system" fn wnd_proc(
                     );
                     return LRESULT(0);
                 }
-                if let Some(f) = state.model.fences.iter().find(|f| f.body.contains(px, py)) {
+                if let Some(f) = state
+                    .model
+                    .fences
+                    .iter()
+                    .rev()
+                    .find(|f| f.body.contains(px, py))
+                {
                     emit_event(
                         hwnd,
                         state,
                         OverlayEvent::FenceScroll { fence: f.id, delta },
                     );
+                }
+            }
+            LRESULT(0)
+        }
+        // 拖拽途中鼠标捕获被外部打断（Alt+Tab / Win / UAC 等）：清理拖拽状态防止永久卡死。
+        WM_CAPTURECHANGED => {
+            let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState;
+            if !ptr.is_null() {
+                let state = unsafe { &mut *ptr };
+                cancel_drag_out_timer(hwnd, state);
+                if let Some(drag) = state.drag.take() {
+                    match drag.kind {
+                        DragKind::Select => emit_event(hwnd, state, OverlayEvent::SelectEnd),
+                        DragKind::Classify { .. } => {
+                            emit_event(hwnd, state, OverlayEvent::IconClassifyCancel)
+                        }
+                        DragKind::GridReorder
+                        | DragKind::SidebarReorder
+                        | DragKind::Move
+                        | DragKind::Resize(_) => emit_event(
+                            hwnd,
+                            state,
+                            OverlayEvent::FenceDragEnd { fence: drag.fence },
+                        ),
+                        DragKind::ConsoleMove => {
+                            emit_event(hwnd, state, OverlayEvent::ConsoleDragEnd)
+                        }
+                        DragKind::ConsoleResize(_) => {
+                            emit_event(hwnd, state, OverlayEvent::ConsoleResizeEnd)
+                        }
+                        _ => {}
+                    }
                 }
             }
             LRESULT(0)
@@ -1160,8 +1417,6 @@ unsafe extern "system" fn wnd_proc(
                 return LRESULT(0);
             }
             let state = unsafe { &mut *ptr };
-            // 鼠标消息 lParam 是客户端坐标；overlay 恰好覆盖虚拟屏幕且无边框，
-            // 客户端坐标即虚拟屏幕坐标，可直接命中测试。
             let (mx, my) = client_point(lparam);
             match msg {
                 WM_LBUTTONDOWN => on_button_down(hwnd, state, mx, my),
@@ -1178,7 +1433,6 @@ unsafe extern "system" fn wnd_proc(
             }
             let state = unsafe { &mut *ptr };
             let (mx, my) = client_point(lparam);
-            // 请求 WM_MOUSELEAVE：光标离开窗口时清除 Dock 放大（避免放大「粘」住）
             unsafe {
                 let mut tme = TRACKMOUSEEVENT {
                     cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -1187,6 +1441,24 @@ unsafe extern "system" fn wnd_proc(
                     dwHoverTime: 0,
                 };
                 let _ = TrackMouseEvent(&mut tme);
+            }
+            // Toast 悬停暂停 3s 自动消失倒计时，离开恢复（需求 §7.2.7）。
+            let over_toast = state
+                .model
+                .toast
+                .as_ref()
+                .is_some_and(|t| t.rect.contains(mx, my));
+            if over_toast != state.toast_hovered {
+                state.toast_hovered = over_toast;
+                if state.toast_active {
+                    unsafe {
+                        if over_toast {
+                            let _ = KillTimer(Some(hwnd), TOAST_TIMER);
+                        } else {
+                            let _ = SetTimer(Some(hwnd), TOAST_TIMER, TOAST_MS, None);
+                        }
+                    }
+                }
             }
             // 非拖拽期间跟踪悬停：目标变化才上报（避免每帧重绘）。
             if state.drag.is_none() {
@@ -1201,7 +1473,6 @@ unsafe extern "system" fn wnd_proc(
                         _ => emit_event(hwnd, state, OverlayEvent::HoverLeave),
                     }
                 }
-                // 控制台控件悬停（展开面板内才生效；折叠胶囊 / 空白处 = None）
                 let cz = state
                     .model
                     .console
@@ -1212,8 +1483,16 @@ unsafe extern "system" fn wnd_proc(
                     state.console_hovered = cz;
                     emit_event(hwnd, state, OverlayEvent::ConsoleHover { zone: cz });
                 }
+                let sh = state
+                    .model
+                    .search
+                    .as_ref()
+                    .and_then(|s| s.rows.iter().position(|(_, _, r)| r.contains(mx, my)));
+                if sh != state.search_hovered {
+                    state.search_hovered = sh;
+                    emit_event(hwnd, state, OverlayEvent::SearchResultHover { index: sh });
+                }
             }
-            // 光标位置变化 → 连续 Dock 放大（位置未变不上报，避免无谓重绘）
             if state.last_cursor != Some((mx, my)) {
                 state.last_cursor = Some((mx, my));
                 emit_event(hwnd, state, OverlayEvent::CursorMove { x: mx, y: my });
@@ -1227,10 +1506,22 @@ unsafe extern "system" fn wnd_proc(
                 return LRESULT(0);
             }
             let state = unsafe { &mut *ptr };
-            // SetWindowRgn 更新区域时会误发 WM_MOUSELEAVE：光标实际仍在栅栏/图标上时
-            // 不要清空悬停，否则会形成 HoverLeave→HoverEnter 的每帧循环（动画定时器
-            // 永不停止，CPU/日志暴涨，最终表现为应用无响应）。
             let (cx, cy) = cursor_client(state);
+            if state.toast_hovered {
+                let still_toast = state
+                    .model
+                    .toast
+                    .as_ref()
+                    .is_some_and(|t| t.rect.contains(cx, cy));
+                if !still_toast {
+                    state.toast_hovered = false;
+                    if state.toast_active {
+                        unsafe {
+                            let _ = SetTimer(Some(hwnd), TOAST_TIMER, TOAST_MS, None);
+                        }
+                    }
+                }
+            }
             if let Some(key) = hover_key(&state.model, cx, cy) {
                 if state.hovered != Some(key) {
                     state.hovered = Some(key);
@@ -1253,7 +1544,6 @@ unsafe extern "system" fn wnd_proc(
                 }
                 return LRESULT(0);
             }
-            // 真正离开：清空悬停 + 光标（清除 Dock 放大）
             state.hovered = None;
             state.console_hovered = None;
             state.last_cursor = None;
@@ -1268,32 +1558,53 @@ unsafe extern "system" fn wnd_proc(
             }
             let state = unsafe { &mut *ptr };
             let (mx, my) = client_point(lparam);
-            // 命中：控制台 → 图标 → 栅栏；未命中任何交互目标时吞掉。
+            // 命中：toast → 控制台 → 顶层图标/栅栏（逆序优先）。
+            if state
+                .model
+                .toast
+                .as_ref()
+                .is_some_and(|t| t.rect.contains(mx, my))
+            {
+                return LRESULT(0);
+            }
             if let Some(c) = &state.model.console
                 && c.rect.contains(mx, my)
             {
                 return LRESULT(0);
             }
-            if let Some(icon) = state.model.icons.iter().find(|i| i.rect.contains(mx, my)) {
-                emit_event(
-                    hwnd,
-                    state,
-                    OverlayEvent::ContextMenu {
-                        fence: icon.fence,
-                        icon: Some(icon.icon),
-                        pos: (mx, my),
-                    },
-                );
-            } else if let Some(f) = state.model.fences.iter().find(|f| f.body.contains(mx, my)) {
-                emit_event(
-                    hwnd,
-                    state,
-                    OverlayEvent::ContextMenu {
-                        fence: f.id,
-                        icon: None,
-                        pos: (mx, my),
-                    },
-                );
+            if let Some(f) = state
+                .model
+                .fences
+                .iter()
+                .rev()
+                .find(|f| f.body.contains(mx, my))
+            {
+                if let Some(icon) = state
+                    .model
+                    .icons
+                    .iter()
+                    .find(|i| i.fence == f.id && i.rect.contains(mx, my))
+                {
+                    emit_event(
+                        hwnd,
+                        state,
+                        OverlayEvent::ContextMenu {
+                            fence: icon.fence,
+                            icon: Some(icon.icon),
+                            pos: (mx, my),
+                        },
+                    );
+                } else {
+                    emit_event(
+                        hwnd,
+                        state,
+                        OverlayEvent::ContextMenu {
+                            fence: f.id,
+                            icon: None,
+                            pos: (mx, my),
+                        },
+                    );
+                }
             }
             LRESULT(0)
         }
@@ -1311,12 +1622,33 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
-        // Quick hide 热键（Ctrl+Alt+H）
+        // Quick hide 热键（默认 Ctrl+Alt+H）
         WM_HOTKEY if wparam.0 as i32 == QUICK_HIDE_HOTKEY_ID => {
             let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState;
             if !ptr.is_null() {
                 let state = unsafe { &mut *ptr };
                 emit_event(hwnd, state, OverlayEvent::QuickHideToggle);
+            }
+            LRESULT(0)
+        }
+        // 全局图标搜索热键（默认 Ctrl+Alt+F）
+        WM_HOTKEY if wparam.0 as i32 == SEARCH_HOTKEY_ID => {
+            let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState;
+            if !ptr.is_null() {
+                let state = unsafe { &mut *ptr };
+                emit_event(hwnd, state, OverlayEvent::SearchToggle);
+            }
+            LRESULT(0)
+        }
+        // 折叠栅栏悬停展开/卷回延迟定时器到期
+        WM_TIMER if wparam.0 == PEEK_UNFOLD_TIMER => {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), PEEK_UNFOLD_TIMER);
+            }
+            let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState;
+            if !ptr.is_null() {
+                let state = unsafe { &mut *ptr };
+                emit_event(hwnd, state, OverlayEvent::PeekTimer);
             }
             LRESULT(0)
         }
@@ -1363,6 +1695,7 @@ unsafe extern "system" fn wnd_proc(
                         orig: drag.orig,
                         pressed_icon: Some(icon_idx),
                         ctrl: is_ctrl_down(),
+                        moved: true,
                     });
                     emit_event(
                         hwnd,
@@ -1386,6 +1719,15 @@ unsafe extern "system" fn wnd_proc(
             if !ptr.is_null() {
                 let state = unsafe { &mut *ptr };
                 emit_event(hwnd, state, OverlayEvent::SyncLibrary);
+            }
+            LRESULT(0)
+        }
+        // toast 定时器：3s 到点，交给 App 清除并重绘。
+        WM_TIMER if wparam.0 == TOAST_TIMER => {
+            let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState;
+            if !ptr.is_null() {
+                let state = unsafe { &mut *ptr };
+                emit_event(hwnd, state, OverlayEvent::ToastExpired);
             }
             LRESULT(0)
         }
@@ -1434,6 +1776,8 @@ unsafe extern "system" fn wnd_proc(
                     OverlayEvent::KeyDown {
                         vk: wparam.0 as u32,
                         ctrl: is_ctrl_down(),
+                        shift: is_shift_down(),
+                        alt: is_alt_down(),
                     },
                 );
             }
@@ -1466,11 +1810,13 @@ unsafe extern "system" fn wnd_proc(
             if !ptr.is_null() {
                 let state = unsafe { &mut *ptr };
                 let flags = lparam.0 as u32;
+                // 中文输入法常在同一条消息中同时携带结果串与新组合串，必须分别处理。
                 if flags & GCS_RESULTSTR.0 != 0 {
                     let text = ime_string(hwnd, GCS_RESULTSTR);
                     emit_event(hwnd, state, OverlayEvent::ImeEnd);
                     emit_event(hwnd, state, OverlayEvent::ImeResult { text });
-                } else if flags & GCS_COMPSTR.0 != 0 {
+                }
+                if flags & GCS_COMPSTR.0 != 0 {
                     let text = ime_string(hwnd, GCS_COMPSTR);
                     emit_event(hwnd, state, OverlayEvent::ImeCompose { text, caret: 0 });
                 }
@@ -1522,8 +1868,24 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
+        WM_SYLVA_DESKTOP_DBLCLICK => {
+            let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState;
+            if !ptr.is_null() {
+                let state = unsafe { &mut *ptr };
+                emit_event(hwnd, state, OverlayEvent::DesktopDoubleClick);
+            }
+            LRESULT(0)
+        }
+        // 系统主题/深浅色切换（ImmersiveColorSet）：通知 App 刷新主题 Token。
+        WM_SETTINGCHANGE => {
+            let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState;
+            if !ptr.is_null() {
+                let state = unsafe { &mut *ptr };
+                emit_event(hwnd, state, OverlayEvent::SystemThemeChanged);
+            }
+            LRESULT(0)
+        }
         // 系统注销/关机：在允许关机前恢复真实桌面图标（恢复守卫进程可能来不及被调度）。
-        // 返回 TRUE 表示同意结束会话；App 侧同步执行 ShowWindow(SW_SHOW)。
         WM_QUERYENDSESSION => {
             let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState;
             if !ptr.is_null() {
@@ -1532,25 +1894,38 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(1)
         }
-        // 外部信号：干净退出消息循环（wnd_proc 跑在主线程，PostQuitMessage 投递到主队列）
+        WM_ENDSESSION if wparam.0 != 0 => {
+            let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState;
+            if !ptr.is_null() {
+                let state = unsafe { &mut *ptr };
+                emit_event(hwnd, state, OverlayEvent::SystemShutdown);
+            }
+            LRESULT(0)
+        }
+        // 外部信号：干净退出消息循环
         WM_APP_QUIT => {
             unsafe { PostQuitMessage(0) };
             LRESULT(0)
         }
-        // 外部关闭请求（用户点关闭按钮 / Alt+F4 / 任务管理器「结束任务」发 WM_CLOSE）：
-        // 走干净退出，让 RAII 恢复被隐藏的真实桌面图标——硬杀会跳过 Drop，桌面图标
-        // 永久消失（卸载程序不再强杀，用户手动关闭即走到这里）。
         WM_CLOSE => {
             unsafe { PostQuitMessage(0) };
             LRESULT(0)
         }
-        // App 注入事件：就地重命名提交后触发一次完整重绘 + 命中模型重建。
-        // `lParam` 是一个 `Box<OverlayEvent>`（发送方 into_raw，这里 from_raw 并释放）。
-        WM_SYLVA_INJECT if lparam.0 != 0 => {
+        // 桌面目录变动：监听线程只投递“有变化”，这里转成 App 事件触发异步镜像同步。
+        WM_SYLVA_DESKTOP_CHANGED => {
             let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState;
             if !ptr.is_null() {
                 let state = unsafe { &mut *ptr };
-                let ev = unsafe { Box::from_raw(lparam.0 as *mut OverlayEvent) };
+                emit_event(hwnd, state, OverlayEvent::DesktopChanged);
+            }
+            LRESULT(0)
+        }
+        // App 注入事件：无论窗口状态是否就绪都先接管 Box 释放所有权，避免内存泄漏。
+        WM_SYLVA_INJECT if lparam.0 != 0 => {
+            let ev = unsafe { Box::from_raw(lparam.0 as *mut OverlayEvent) };
+            let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState;
+            if !ptr.is_null() {
+                let state = unsafe { &mut *ptr };
                 emit_event(hwnd, state, *ev);
             }
             LRESULT(0)
@@ -1595,6 +1970,25 @@ fn on_button_down(hwnd: HWND, state: &mut WindowState, mx: f32, my: f32) {
         emit_event(hwnd, state, OverlayEvent::EditCaret { x: mx });
         return;
     }
+    // 顶部全局搜索面板优先：点中结果行立即启动，点中面板其余区域吞掉点击。
+    if let Some(s) = &state.model.search
+        && s.panel.contains(mx, my)
+    {
+        if let Some(&(fence, icon, _)) = s.rows.iter().find(|(_, _, r)| r.contains(mx, my)) {
+            emit_event(hwnd, state, OverlayEvent::SearchResultClick { fence, icon });
+        }
+        return;
+    }
+    // toast 在最上层：点在动作上触发撤销，点在其它区域吞掉（不穿透到栅栏）。
+    if let Some(t) = &state.model.toast {
+        if t.action.is_some_and(|a| a.contains(mx, my)) {
+            emit_event(hwnd, state, OverlayEvent::ToastAction);
+            return;
+        }
+        if t.rect.contains(mx, my) {
+            return;
+        }
+    }
     // 控制台优先：面板上的点击不落到栅栏/图标。控件（关闭/勾选/删除/添加）优先于
     // 标题栏拖动——关闭按钮就在标题栏内，先判控件才能「点 × 即关」而非开始拖动。
     if let Some(c) = &state.model.console
@@ -1617,6 +2011,7 @@ fn on_button_down(hwnd: HWND, state: &mut WindowState, mx: f32, my: f32) {
                     orig: console_rect,
                     pressed_icon: None,
                     ctrl: false,
+                    moved: false,
                 });
                 unsafe { SetCapture(hwnd) };
             }
@@ -1631,6 +2026,7 @@ fn on_button_down(hwnd: HWND, state: &mut WindowState, mx: f32, my: f32) {
                 orig: c.rect,
                 pressed_icon: None,
                 ctrl: false,
+                moved: false,
             });
             unsafe {
                 let _ = SetCursor(Some(zone_cursor(zone)));
@@ -1646,6 +2042,7 @@ fn on_button_down(hwnd: HWND, state: &mut WindowState, mx: f32, my: f32) {
                 orig: c.rect,
                 pressed_icon: None,
                 ctrl: false,
+                moved: false,
             });
             unsafe {
                 let cur = LoadCursorW(None, IDC_SIZEALL).unwrap_or_default();
@@ -1656,10 +2053,12 @@ fn on_button_down(hwnd: HWND, state: &mut WindowState, mx: f32, my: f32) {
         }
         return; // 面板空白：吞掉点击
     }
-    // 优先级：缩放区域 > 标题栏 > 空白。
-    for f in &state.model.fences {
+    // 优先级：缩放区域 > 标题栏 > 空白（逆序遍历，确保重叠栅栏时顶层优先）。
+    for f in state.model.fences.iter().rev() {
         if f.body.contains(mx, my) {
-            if let Some(zone) = resize_zone_at(f, mx, my) {
+            if !state.model.lock_fences
+                && let Some(zone) = resize_zone_at(f, mx, my)
+            {
                 state.drag = Some(DragState {
                     kind: DragKind::Resize(zone),
                     fence: f.id,
@@ -1667,58 +2066,41 @@ fn on_button_down(hwnd: HWND, state: &mut WindowState, mx: f32, my: f32) {
                     orig: f.body,
                     pressed_icon: None,
                     ctrl: false,
+                    moved: false,
                 });
-                // 拖拽期间 SetCapture 不再发 WM_SETCURSOR，这里锁定一次缩放光标
                 unsafe {
                     let _ = SetCursor(Some(zone_cursor(zone)));
                 }
                 unsafe { SetCapture(hwnd) };
                 return;
             }
-            break;
-        }
-    }
-    for f in &state.model.fences {
-        if f.title.contains(mx, my) {
-            // 侧边栏图标上点击不启动拖动（留给 mouseup 作为单击打开文件）
-            let on_icon = state
-                .model
-                .icons
-                .iter()
-                .any(|i| i.fence == f.id && i.rect.contains(mx, my));
-            if on_icon {
-                break; // 跳到下方 body+图标处理
-            }
-            state.drag = Some(DragState {
-                kind: DragKind::Move,
-                fence: f.id,
-                start: (mx, my),
-                orig: f.body,
-                pressed_icon: None,
-                ctrl: false,
-            });
-            unsafe {
-                let cur = LoadCursorW(None, IDC_SIZEALL).unwrap_or_default();
-                let _ = SetCursor(Some(cur));
-            }
-            unsafe { SetCapture(hwnd) };
-            return;
-        }
-    }
-    // 兜底：按下栅栏主体。
-    // - 空白处 → 框选（橡皮筋多选，资源管理器行为；拖动过程中移动栅栏改走标题栏/图标）。
-    // - 图标上 → 拖动栅栏；位移小时作为「单击选中」，位移大时仍是拖动。
-    for f in &state.model.fences {
-        if f.body.contains(mx, my) {
+            // 命中顶层栅栏（非缩放边），不再穿透到底层栅栏。
             let pressed_icon = state
                 .model
                 .icons
                 .iter()
                 .find(|i| i.fence == f.id && i.rect.contains(mx, my))
                 .map(|i| i.icon);
+            if pressed_icon.is_none() && f.title.contains(mx, my) {
+                state.drag = Some(DragState {
+                    kind: DragKind::Move,
+                    fence: f.id,
+                    start: (mx, my),
+                    orig: f.body,
+                    pressed_icon: None,
+                    ctrl: false,
+                    moved: false,
+                });
+                if !state.model.lock_fences {
+                    unsafe {
+                        let cur = LoadCursorW(None, IDC_SIZEALL).unwrap_or_default();
+                        let _ = SetCursor(Some(cur));
+                    }
+                }
+                unsafe { SetCapture(hwnd) };
+                return;
+            }
             if pressed_icon.is_none() {
-                // 标题栏被关闭后没有标题拖动把手：空白区域直接移动栅栏。
-                // 代价是该栅栏不支持橡皮筋框选（无标题栏时的取舍）。
                 if !f.show_title {
                     state.drag = Some(DragState {
                         kind: DragKind::Move,
@@ -1727,6 +2109,7 @@ fn on_button_down(hwnd: HWND, state: &mut WindowState, mx: f32, my: f32) {
                         orig: f.body,
                         pressed_icon: None,
                         ctrl: false,
+                        moved: false,
                     });
                     unsafe { SetCapture(hwnd) };
                     return;
@@ -1739,8 +2122,8 @@ fn on_button_down(hwnd: HWND, state: &mut WindowState, mx: f32, my: f32) {
                     orig: f.body,
                     pressed_icon: None,
                     ctrl,
+                    moved: false,
                 });
-                // 空白按下即清空选择（Explorer 行为）；拖拽中再逐帧上报框选结果
                 emit_event(
                     hwnd,
                     state,
@@ -1753,6 +2136,7 @@ fn on_button_down(hwnd: HWND, state: &mut WindowState, mx: f32, my: f32) {
                 unsafe { SetCapture(hwnd) };
                 return;
             }
+            // 图标按下：保持箭头光标（不切 IDC_SIZEALL），等待判断单击/重排/分类/拖出。
             state.drag = Some(DragState {
                 kind: DragKind::Move,
                 fence: f.id,
@@ -1760,11 +2144,8 @@ fn on_button_down(hwnd: HWND, state: &mut WindowState, mx: f32, my: f32) {
                 orig: f.body,
                 pressed_icon,
                 ctrl: is_ctrl_down(),
+                moved: false,
             });
-            unsafe {
-                let cur = LoadCursorW(None, IDC_SIZEALL).unwrap_or_default();
-                let _ = SetCursor(Some(cur));
-            }
             unsafe { SetCapture(hwnd) };
             return;
         }
@@ -1834,14 +2215,24 @@ fn zone_cursor(zone: ResizeZone) -> HCURSOR {
 /// 边缘/角 → 对应 resize 光标；标题栏 → 移动光标；图标/空白一律普通箭头。
 /// 侧边栏：图标上保持箭头（点击打开），空白处才显示移动把手。
 fn cursor_at(model: &HitModel, mx: f32, my: f32) -> HCURSOR {
-    // 控制台面板：边缘/角 = resize 光标，控件/空白 = 箭头，标题栏 = 移动光标
+    if model
+        .toast
+        .as_ref()
+        .is_some_and(|t| t.rect.contains(mx, my))
+    {
+        return unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() };
+    }
+    // 控制台面板：控件优先于边缘缩放（与 on_button_down 保持一致，避免关闭按钮右侧误显缩放光标）
     if let Some(c) = &model.console
         && c.rect.contains(mx, my)
     {
+        if console_zone_at(c, mx, my).is_some() {
+            return unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() };
+        }
         if let Some(zone) = console_resize_zone_at(c, mx, my) {
             return zone_cursor(zone);
         }
-        if c.title.contains(mx, my) && console_zone_at(c, mx, my).is_none() {
+        if c.title.contains(mx, my) {
             return unsafe { LoadCursorW(None, IDC_SIZEALL).unwrap_or_default() };
         }
         return unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() };
@@ -1849,14 +2240,16 @@ fn cursor_at(model: &HitModel, mx: f32, my: f32) -> HCURSOR {
     let Some(f) = model
         .fences
         .iter()
+        .rev()
         .find(|f| f.body.contains(mx, my) || f.title.contains(mx, my))
     else {
         return unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() };
     };
-    if let Some(zone) = resize_zone_at(f, mx, my) {
+    if !model.lock_fences
+        && let Some(zone) = resize_zone_at(f, mx, my)
+    {
         return zone_cursor(zone);
     }
-    // 侧边栏：图标上保持箭头（单击打开），只有空白处显示移动光标
     let on_icon = model
         .icons
         .iter()
@@ -1864,28 +2257,35 @@ fn cursor_at(model: &HitModel, mx: f32, my: f32) -> HCURSOR {
     if on_icon {
         return unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() };
     }
-    // 非缩放区：标题栏是移动把手，正文/图标保持箭头（像资源管理器）。
-    if f.title.contains(mx, my) {
+    if !model.lock_fences && f.title.contains(mx, my) {
         return unsafe { LoadCursorW(None, IDC_SIZEALL).unwrap_or_default() };
     }
     unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() }
 }
 
-/// 悬停目标：先图标后栅栏（图标优先）。未命中任何栅栏时返回 None。
+/// 悬停目标：先 toast/控制台遮挡，再按顶层优先查找栅栏与图标。
 fn hover_key(model: &HitModel, mx: f32, my: f32) -> Option<(usize, Option<usize>)> {
-    // 鼠标在控制台面板上时不悬停任何栅栏/图标（面板浮于栅栏之上）
+    if model
+        .toast
+        .as_ref()
+        .is_some_and(|t| t.rect.contains(mx, my))
+    {
+        return None;
+    }
     if let Some(c) = &model.console
         && c.rect.contains(mx, my)
     {
         return None;
     }
-    for icon in &model.icons {
-        if icon.rect.contains(mx, my) {
-            return Some((icon.fence, Some(icon.icon)));
-        }
-    }
-    for f in &model.fences {
+    for f in model.fences.iter().rev() {
         if f.body.contains(mx, my) {
+            if let Some(icon) = model
+                .icons
+                .iter()
+                .find(|i| i.fence == f.id && i.rect.contains(mx, my))
+            {
+                return Some((icon.fence, Some(icon.icon)));
+            }
             return Some((f.id, None));
         }
     }
@@ -1895,6 +2295,10 @@ fn hover_key(model: &HitModel, mx: f32, my: f32) -> Option<(usize, Option<usize>
 /// Shift 是否按下：按住 Shift 拖图标时立即进入 OLE 拖出（跳过延迟）。
 fn is_shift_down() -> bool {
     unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 }
+}
+
+fn is_alt_down() -> bool {
+    unsafe { GetKeyState(VK_MENU.0 as i32) < 0 }
 }
 
 /// 当前光标位置转 overlay 客户端坐标。
@@ -1933,11 +2337,12 @@ fn begin_drag_out(hwnd: HWND, state: &mut WindowState, fence: usize, icon: usize
     emit_event(hwnd, state, OverlayEvent::IconDragOut { fence, icon });
 }
 
-/// 光标下除源栅栏之外的栅栏（用于分类目标）。
+/// 光标下除源栅栏之外的顶层栅栏（用于分类目标，逆序匹配与点击/悬停一致）。
 fn other_fence_hit(model: &HitModel, source: usize, mx: f32, my: f32) -> Option<FenceHit> {
     model
         .fences
         .iter()
+        .rev()
         .find(|f| f.id != source && f.body.contains(mx, my))
         .copied()
 }
@@ -1972,6 +2377,15 @@ fn on_mouse_move(hwnd: HWND, state: &mut WindowState, mx: f32, my: f32) {
             // 按下点在图标上：拖到另一个栅栏 = 分类移动/复制；拖到所有栅栏之外 =
             // OLE 拖出。图标上按下不再移动整个栅栏，避免与两种拖拽语义冲突。
             if let Some(icon_idx) = drag.pressed_icon {
+                // 溢出格只响应单击/双击展开，禁止拖出、重排或分类。
+                if state
+                    .model
+                    .icons
+                    .iter()
+                    .any(|i| i.fence == drag.fence && i.icon == icon_idx && i.overflow)
+                {
+                    return;
+                }
                 let source = state
                     .model
                     .fences
@@ -1999,6 +2413,7 @@ fn on_mouse_move(hwnd: HWND, state: &mut WindowState, mx: f32, my: f32) {
                         orig: drag.orig,
                         pressed_icon: Some(icon_idx),
                         ctrl: is_ctrl_down(),
+                        moved: true,
                     });
                     emit_event(
                         hwnd,
@@ -2033,6 +2448,7 @@ fn on_mouse_move(hwnd: HWND, state: &mut WindowState, mx: f32, my: f32) {
                             orig: drag.orig,
                             pressed_icon: Some(icon_idx),
                             ctrl: false,
+                            moved: true,
                         });
                         emit_event(
                             hwnd,
@@ -2067,6 +2483,7 @@ fn on_mouse_move(hwnd: HWND, state: &mut WindowState, mx: f32, my: f32) {
                         orig: drag.orig,
                         pressed_icon: Some(icon_idx),
                         ctrl: drag.ctrl,
+                        moved: true,
                     });
                     emit_event(
                         hwnd,
@@ -2083,9 +2500,23 @@ fn on_mouse_move(hwnd: HWND, state: &mut WindowState, mx: f32, my: f32) {
                 }
                 return;
             }
-            // 标题栏/空白拖动：原始目标左上角 + 鼠标相对按下点的位移。
-            let raw_x = orig.x + (mx - drag.start.0);
-            let raw_y = orig.y + (my - drag.start.1);
+            // 锁定布局时禁止拖动栅栏本体（仍保留单击选中与双击折叠）。
+            if state.model.lock_fences {
+                return;
+            }
+            // 标题栏/空白拖动：未越过单击阈值前不触发 FenceMove，避免纯单击手抖弹出辅助线；
+            // 一旦越过阈值即置 moved=true，松手时保证发出 FenceDragEnd 彻底清除辅助线。
+            let dx = mx - drag.start.0;
+            let dy = my - drag.start.1;
+            let moved2 = dx * dx + dy * dy;
+            if !drag.moved && moved2 < CLICK_DRAG_THRESHOLD * CLICK_DRAG_THRESHOLD {
+                return;
+            }
+            if let Some(d) = state.drag.as_mut() {
+                d.moved = true;
+            }
+            let raw_x = orig.x + dx;
+            let raw_y = orig.y + dy;
             let event = OverlayEvent::FenceMove {
                 fence: drag.fence,
                 pos: (raw_x, raw_y),
@@ -2107,6 +2538,7 @@ fn on_mouse_move(hwnd: HWND, state: &mut WindowState, mx: f32, my: f32) {
                         orig: drag.orig,
                         pressed_icon: Some(icon_idx),
                         ctrl: is_ctrl_down(),
+                        moved: true,
                     });
                     emit_event(
                         hwnd,
@@ -2156,6 +2588,7 @@ fn on_mouse_move(hwnd: HWND, state: &mut WindowState, mx: f32, my: f32) {
                         orig: drag.orig,
                         pressed_icon: Some(icon_idx),
                         ctrl: is_ctrl_down(),
+                        moved: true,
                     });
                     emit_event(
                         hwnd,
@@ -2195,6 +2628,12 @@ fn on_mouse_move(hwnd: HWND, state: &mut WindowState, mx: f32, my: f32) {
                 let next = other_fence_hit(&state.model, drag.fence, mx, my).map(|f| f.id);
                 if next.is_some() {
                     cancel_drag_out_timer(hwnd, state);
+                } else if outside_source(&state.model, drag.fence, mx, my) {
+                    if is_shift_down() {
+                        begin_drag_out(hwnd, state, drag.fence, icon_idx);
+                        return;
+                    }
+                    schedule_drag_out_timer(hwnd, state);
                 }
                 if next != target {
                     state.drag = Some(DragState {
@@ -2204,6 +2643,7 @@ fn on_mouse_move(hwnd: HWND, state: &mut WindowState, mx: f32, my: f32) {
                         orig: drag.orig,
                         pressed_icon: Some(icon_idx),
                         ctrl: is_ctrl_down(),
+                        moved: true,
                     });
                     emit_event(
                         hwnd,
@@ -2236,16 +2676,33 @@ fn on_mouse_move(hwnd: HWND, state: &mut WindowState, mx: f32, my: f32) {
             emit_event(hwnd, state, event);
         }
         DragKind::ConsoleSlider | DragKind::ConsoleGrid => {
+            // 滑轨 / 网格拖动期间按最近命中区钳制坐标，防止鼠标纵向偏离 1px 就断触。
             let slider = matches!(drag.kind, DragKind::ConsoleSlider);
-            if let Some(c) = &state.model.console
-                && let Some(zone) = console_zone_at(c, mx, my)
-            {
-                let valid = if slider {
-                    matches!(zone, ConsoleZone::FenceOpacity(_))
+            if let Some(c) = &state.model.console {
+                let best = if slider {
+                    c.zones
+                        .iter()
+                        .filter(|(z, _)| matches!(z, ConsoleZone::FenceOpacity(_)))
+                        .min_by(|(_, a), (_, b)| {
+                            let ca = a.x + a.w * 0.5;
+                            let cb = b.x + b.w * 0.5;
+                            (ca - mx).abs().total_cmp(&(cb - mx).abs())
+                        })
+                        .map(|(z, _)| *z)
                 } else {
-                    matches!(zone, ConsoleZone::GridPicker(_, _))
+                    c.zones
+                        .iter()
+                        .filter(|(z, _)| matches!(z, ConsoleZone::GridPicker(_, _)))
+                        .min_by(|(_, a), (_, b)| {
+                            let da =
+                                (a.x + a.w * 0.5 - mx).powi(2) + (a.y + a.h * 0.5 - my).powi(2);
+                            let db =
+                                (b.x + b.w * 0.5 - mx).powi(2) + (b.y + b.h * 0.5 - my).powi(2);
+                            da.total_cmp(&db)
+                        })
+                        .map(|(z, _)| *z)
                 };
-                if valid {
+                if let Some(zone) = best {
                     emit_event(hwnd, state, OverlayEvent::ConsoleControlDrag { zone });
                 }
             }
@@ -2285,6 +2742,12 @@ fn on_mouse_move(hwnd: HWND, state: &mut WindowState, mx: f32, my: f32) {
         }
         DragKind::Resize(zone) => {
             let (dx, dy) = (mx - drag.start.0, my - drag.start.1);
+            if !drag.moved && dx.abs() < 1.0 && dy.abs() < 1.0 {
+                return;
+            }
+            if let Some(d) = state.drag.as_mut() {
+                d.moved = true;
+            }
             // 原始目标矩形：被拖的边跟随鼠标，锚定边保持按下时位置
             let mut r = orig;
             match zone {
@@ -2431,7 +2894,7 @@ fn on_button_up(hwnd: HWND, state: &mut WindowState, mx: f32, my: f32) {
             let dy = my - drag.start.1;
             let moved = dx * dx + dy * dy;
             let t = CLICK_DRAG_THRESHOLD;
-            if moved < t * t {
+            if !drag.moved && moved < t * t {
                 match drag.pressed_icon {
                     Some(icon) => {
                         let overflow = state
@@ -2453,6 +2916,7 @@ fn on_button_up(hwnd: HWND, state: &mut WindowState, mx: f32, my: f32) {
                                     fence: drag.fence,
                                     icon,
                                     ctrl: drag.ctrl,
+                                    shift: is_shift_down(),
                                 },
                             );
                         }
@@ -2506,9 +2970,11 @@ fn on_button_up(hwnd: HWND, state: &mut WindowState, mx: f32, my: f32) {
                 );
             }
         }
-        // 框选/控制台拖拽不是栅栏布局变化，不触发栅栏持久化
-        if matches!(drag.kind, DragKind::Resize(_) | DragKind::SidebarReorder)
-            || (drag.kind == DragKind::Move && drag.pressed_icon.is_none())
+        // 只要本次拖拽曾经发出过 FenceMove 或 FenceResize（drag.moved == true），
+        // 松手必发 FenceDragEnd 彻底清除参考线与尺寸徽标（即使拖出去又拖回原点）。
+        if drag.moved
+            && (matches!(drag.kind, DragKind::Resize(_))
+                || (drag.kind == DragKind::Move && drag.pressed_icon.is_none()))
         {
             emit_event(
                 hwnd,
@@ -2567,44 +3033,63 @@ fn compute_reorder_target(
     }
 }
 
-/// 双击图标：把下标交给 App 打开对应项。
+/// 双击：优先拦截编辑框、toast、控制中心，再按顶层优先匹配栅栏/图标。
 fn on_double_click(hwnd: HWND, state: &mut WindowState, mx: f32, my: f32) {
-    // 编辑框内双击同样不穿透（WM_LBUTTONDBLCLK 独立到达，需单独守卫）
     if let Some(er) = state.model.edit_rect
         && er.contains(mx, my)
     {
         return;
     }
-    for icon in &state.model.icons {
-        if icon.rect.contains(mx, my) {
-            // 双击溢出格 = 展开/收起，不打开文件。
-            if icon.overflow {
+    if let Some(t) = &state.model.toast
+        && t.rect.contains(mx, my)
+    {
+        if t.action.is_some_and(|a| a.contains(mx, my)) {
+            emit_event(hwnd, state, OverlayEvent::ToastAction);
+        }
+        return;
+    }
+    // 控制台面板不穿透到底层桌面/栅栏；快速连点控件（如步进 +/-）按单击继续生效。
+    if let Some(c) = &state.model.console
+        && c.rect.contains(mx, my)
+    {
+        if let Some(zone) = console_zone_at(c, mx, my) {
+            emit_event(hwnd, state, OverlayEvent::ConsoleClick { zone });
+        }
+        return;
+    }
+    for f in state.model.fences.iter().rev() {
+        if f.body.contains(mx, my) {
+            if let Some(icon) = state
+                .model
+                .icons
+                .iter()
+                .find(|i| i.fence == f.id && i.rect.contains(mx, my))
+            {
+                if icon.overflow {
+                    emit_event(
+                        hwnd,
+                        state,
+                        OverlayEvent::OverflowClicked { fence: icon.fence },
+                    );
+                } else {
+                    emit_event(
+                        hwnd,
+                        state,
+                        OverlayEvent::IconDoubleClicked {
+                            fence: icon.fence,
+                            icon: icon.icon,
+                        },
+                    );
+                }
+                return;
+            }
+            if f.title.contains(mx, my) {
                 emit_event(
                     hwnd,
                     state,
-                    OverlayEvent::OverflowClicked { fence: icon.fence },
-                );
-            } else {
-                emit_event(
-                    hwnd,
-                    state,
-                    OverlayEvent::IconDoubleClicked {
-                        fence: icon.fence,
-                        icon: icon.icon,
-                    },
+                    OverlayEvent::FenceDoubleClicked { fence: f.id },
                 );
             }
-            return;
-        }
-    }
-    // 双击栅栏标题：折叠 / 展开（与单击选中、拖动移动互不冲突）。
-    for f in &state.model.fences {
-        if f.title.contains(mx, my) {
-            emit_event(
-                hwnd,
-                state,
-                OverlayEvent::FenceDoubleClicked { fence: f.id },
-            );
             return;
         }
     }
@@ -2616,7 +3101,7 @@ fn emit_event(hwnd: HWND, state: &mut WindowState, event: OverlayEvent) {
         // None = 模态期间再入被丢弃，保持当前命中模型（见 `set_event_handler` 注释）
         if let Some(model) = handler(event) {
             state.model = model;
-            apply_region(hwnd, &state.model, &mut state.last_region);
+            apply_region(hwnd, &state.model, &mut state.last_region_rects);
         }
     }
 }
@@ -2786,6 +3271,28 @@ mod tests {
     }
 
     #[test]
+    fn toast_makes_hit_model_non_empty() {
+        let model = HitModel {
+            toast: Some(ToastHit {
+                rect: RectF {
+                    x: 10.0,
+                    y: 10.0,
+                    w: 200.0,
+                    h: 36.0,
+                },
+                action: Some(RectF {
+                    x: 180.0,
+                    y: 10.0,
+                    w: 24.0,
+                    h: 36.0,
+                }),
+            }),
+            ..HitModel::default()
+        };
+        assert!(!model.is_empty());
+    }
+
+    #[test]
     fn build_region_unions_without_panic() {
         // 纯 GDI 区域运算（无需 GPU/窗口）：验证合并逻辑可跑且能正确释放中间资源。
         let model = HitModel {
@@ -2845,10 +3352,39 @@ mod tests {
             console: None,
             edit_rect: None,
             guides: vec![],
+            toast: None,
+            search: None,
+            lock_fences: false,
         };
         let rgn = build_region(&model).expect("有栅栏就应有区域");
         unsafe {
             let _ = DeleteObject(rgn.into());
+        }
+    }
+
+    #[test]
+    fn custom_messages_and_timers_are_unique() {
+        let msgs = [
+            WM_APP_QUIT,
+            WM_SYLVA_INJECT,
+            WM_TRAY,
+            WM_SYLVA_DESKTOP_MENU,
+            WM_SYLVA_DESKTOP_CHANGED,
+            WM_SYLVA_DESKTOP_DBLCLICK,
+        ];
+        for i in 0..msgs.len() {
+            for j in (i + 1)..msgs.len() {
+                assert_ne!(
+                    msgs[i], msgs[j],
+                    "custom message ID collision at {i} and {j}"
+                );
+            }
+        }
+        let timers = [SYNC_LIBRARY_TIMER, ANIM_TIMER, DRAG_OUT_TIMER, TOAST_TIMER];
+        for i in 0..timers.len() {
+            for j in (i + 1)..timers.len() {
+                assert_ne!(timers[i], timers[j], "timer ID collision at {i} and {j}");
+            }
         }
     }
 }

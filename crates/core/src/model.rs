@@ -380,6 +380,12 @@ pub struct FenceAppearance {
     /// 是否渲染该栅栏；false 时成员保留、可在控制中心重新显示。
     #[serde(default)]
     pub hidden: bool,
+    /// 仅桌面收件箱生效：开启后在视图中隐藏已被其他栅栏收录的项（不修改只读镜像成员列表）。
+    #[serde(default)]
+    pub hide_classified: bool,
+    /// 折叠态下鼠标悬停标题栏是否自动临时展开（移出后自动卷回）。
+    #[serde(default)]
+    pub auto_unfold: bool,
 }
 
 fn default_true() -> bool {
@@ -422,6 +428,8 @@ impl Default for FenceAppearance {
             icon_shape: IconShape::Square,
             hover_effect: HoverEffect::Scale,
             hidden: false,
+            hide_classified: false,
+            auto_unfold: false,
         }
     }
 }
@@ -651,6 +659,10 @@ pub struct Desk {
     /// 删除/移出操作的撤销队列（持久化，重启后仍可撤销）。
     #[serde(default)]
     pub undo: UndoStack,
+    /// 多显示器拓扑布局记忆：拓扑签名 → (`fence_id -> bounds`)。
+    /// 笔记本拔插外接显示器切换拓扑时自动恢复各栅栏历史位置。
+    #[serde(default)]
+    pub monitor_layouts: std::collections::BTreeMap<String, std::collections::BTreeMap<u64, Rect>>,
 }
 
 /// 插件种类：内置实现 / 外部清单（当前只有内置种类有界面实现）。
@@ -750,6 +762,7 @@ impl Desk {
             plugins: default_plugins(),
             desktop_mode: false,
             undo: UndoStack::default(),
+            monitor_layouts: std::collections::BTreeMap::new(),
         }
     }
 
@@ -761,9 +774,21 @@ impl Desk {
         self.fences.iter_mut().find(|f| f.id == id)
     }
 
-    /// 下一个可用的栅栏 id（简单自增，稳定即可）。
+    /// 下一个可用的栅栏 id：同时避开现有栅栏与撤销栈中待恢复栅栏的 id，
+    /// 防止删除最高 id 栅栏后立即新建栅栏发生 id 复用冲突。
     pub fn next_fence_id(&self) -> u64 {
-        self.fences.iter().map(|f| f.id).max().unwrap_or(0) + 1
+        let max_live = self.fences.iter().map(|f| f.id).max().unwrap_or(0);
+        let max_undo = self
+            .undo
+            .entries
+            .iter()
+            .filter_map(|e| match &e.action {
+                crate::history::UndoAction::RestoreFence { fence, .. } => Some(fence.id),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+        max_live.max(max_undo) + 1
     }
 
     /// 查询图标的归属位置。
@@ -822,6 +847,113 @@ impl Desk {
         }
         self.free_icons.retain(|id| self.icons.contains_key(id));
     }
+
+    /// 返回栅栏 `fence_idx` 当前应展示的成员下标列表（对应 `fences[fence_idx].icon_ids` 下标）。
+    ///
+    /// 当目标为桌面收件箱且开启 `hide_classified` 时，自动过滤掉已被任意其他栅栏收录的项
+    /// （同时按 `ItemId` 与忽略大小写的 `path` 匹配，避免枚举项与拖入项 ID 不同时漏判）。
+    /// 收件箱底层 `icon_ids` 保持不变，从其他栅栏移出后自动重新显示。
+    pub fn visible_icon_indices(&self, fence_idx: usize) -> Vec<usize> {
+        let Some(fence) = self.fences.get(fence_idx) else {
+            return Vec::new();
+        };
+        if fence.kind != FenceKind::DesktopInbox || !fence.appearance.hide_classified {
+            return (0..fence.icon_ids.len()).collect();
+        }
+        let mut other_ids = std::collections::HashSet::new();
+        let mut other_paths = std::collections::HashSet::new();
+        for (j, other) in self.fences.iter().enumerate() {
+            if j == fence_idx {
+                continue;
+            }
+            for id in &other.icon_ids {
+                other_ids.insert(id.as_str());
+                if let Some(p) = self.icons.get(id).and_then(|ic| ic.path.as_deref()) {
+                    other_paths.insert(p.to_ascii_lowercase());
+                }
+            }
+        }
+        fence
+            .icon_ids
+            .iter()
+            .enumerate()
+            .filter_map(|(i, id)| {
+                if other_ids.contains(id.as_str()) {
+                    return None;
+                }
+                if let Some(p) = self.icons.get(id).and_then(|ic| ic.path.as_deref())
+                    && other_paths.contains(&p.to_ascii_lowercase())
+                {
+                    return None;
+                }
+                Some(i)
+            })
+            .collect()
+    }
+
+    /// 桌面收件箱当前因「隐藏其他栅栏已有项」而被过滤掉的项数。
+    pub fn hidden_classified_count(&self, fence_idx: usize) -> usize {
+        let Some(fence) = self.fences.get(fence_idx) else {
+            return 0;
+        };
+        if fence.kind != FenceKind::DesktopInbox || !fence.appearance.hide_classified {
+            return 0;
+        }
+        fence
+            .icon_ids
+            .len()
+            .saturating_sub(self.visible_icon_indices(fence_idx).len())
+    }
+
+    /// 记录当前显示器拓扑下所有栅栏的位置与尺寸（最多保留 8 套拓扑防止配置膨胀）。
+    pub fn record_monitor_layout(&mut self, signature: &str) {
+        if signature.is_empty() || self.fences.is_empty() {
+            return;
+        }
+        let mut map = std::collections::BTreeMap::new();
+        for f in &self.fences {
+            map.insert(f.id, f.bounds);
+        }
+        self.monitor_layouts.insert(signature.to_string(), map);
+        while self.monitor_layouts.len() > 8 {
+            if let Some(first_key) = self.monitor_layouts.keys().next().cloned() {
+                if first_key == signature {
+                    break;
+                }
+                self.monitor_layouts.remove(&first_key);
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// 切换到已知显示器拓扑时恢复各栅栏记忆位置；返回是否有任意栅栏坐标被恢复。
+    pub fn restore_monitor_layout(&mut self, signature: &str) -> bool {
+        let Some(saved) = self.monitor_layouts.get(signature).cloned() else {
+            return false;
+        };
+        let mut restored = false;
+        for f in &mut self.fences {
+            if let Some(&rect) = saved.get(&f.id)
+                && f.bounds != rect
+            {
+                f.bounds = rect;
+                restored = true;
+            }
+        }
+        restored
+    }
+}
+
+/// 根据显示器几何列表 `(x, y, w, h)` 生成顺序无关的稳定拓扑签名。
+pub fn monitor_topology_signature(monitors: &[(i32, i32, i32, i32)]) -> String {
+    let mut sorted: Vec<(i32, i32, i32, i32)> = monitors.to_vec();
+    sorted.sort_unstable();
+    sorted
+        .into_iter()
+        .map(|(x, y, w, h)| format!("{x},{y},{w},{h}"))
+        .collect::<Vec<_>>()
+        .join("|")
 }
 
 impl IconLocation {
@@ -1031,5 +1163,96 @@ mod tests {
         assert_eq!(t.name, "旧事项");
         assert_eq!(t.detail, "");
         assert!(t.done);
+    }
+
+    #[test]
+    fn inbox_hide_classified_filters_by_id_or_path_and_restores_on_remove() {
+        let mut desk = Desk::new(crate::config::AppSettings::default());
+        let mut a = Icon::new("desk:a".into(), "A".into(), ItemKind::Doc);
+        a.path = Some(r"C:\Users\Alice\Desktop\a.txt".into());
+        let mut a_dup = Icon::new("collected:a".into(), "A".into(), ItemKind::Doc);
+        a_dup.path = Some(r"c:\users\alice\desktop\A.TXT".into());
+        let mut b = Icon::new("desk:b".into(), "B".into(), ItemKind::Doc);
+        b.path = Some(r"C:\Users\Alice\Desktop\b.txt".into());
+        let mut c = Icon::new("desk:c".into(), "C".into(), ItemKind::Doc);
+        c.path = Some(r"C:\Users\Alice\Desktop\c.txt".into());
+        desk.icons.insert(a.id.clone(), a);
+        desk.icons.insert(a_dup.id.clone(), a_dup);
+        desk.icons.insert(b.id.clone(), b);
+        desk.icons.insert(c.id.clone(), c);
+
+        let mut inbox = Fence {
+            id: 1,
+            title: Some("桌面收件箱".into()),
+            monitor_id: 0,
+            bounds: Rect::new(0.0, 0.0, 300.0, 200.0),
+            state: FenceState::Expanded,
+            icon_ids: vec!["desk:a".into(), "desk:b".into(), "desk:c".into()],
+            appearance: FenceAppearance::default(),
+            kind: FenceKind::DesktopInbox,
+            scroll: 0.0,
+            storage_path: Some(r"C:\Users\Alice\Desktop".into()),
+            sidebar_collapsed: false,
+            suppressed_paths: Vec::new(),
+        };
+        let manual = Fence {
+            id: 2,
+            title: Some("工作".into()),
+            monitor_id: 0,
+            bounds: Rect::new(320.0, 0.0, 300.0, 200.0),
+            state: FenceState::Expanded,
+            icon_ids: vec!["collected:a".into(), "desk:b".into()],
+            appearance: FenceAppearance::default(),
+            kind: FenceKind::Manual,
+            scroll: 0.0,
+            storage_path: None,
+            sidebar_collapsed: false,
+            suppressed_paths: Vec::new(),
+        };
+        desk.fences.push(inbox.clone());
+        desk.fences.push(manual);
+        assert_eq!(desk.visible_icon_indices(0), vec![0, 1, 2]);
+        assert_eq!(desk.hidden_classified_count(0), 0);
+
+        inbox.appearance.hide_classified = true;
+        desk.fences[0] = inbox;
+        assert_eq!(desk.visible_icon_indices(0), vec![2]);
+        assert_eq!(desk.hidden_classified_count(0), 2);
+        assert_eq!(desk.fences[0].icon_ids.len(), 3);
+
+        desk.fences[1].icon_ids.retain(|id| id != "desk:b");
+        assert_eq!(desk.visible_icon_indices(0), vec![1, 2]);
+        assert_eq!(desk.hidden_classified_count(0), 1);
+    }
+
+    #[test]
+    fn monitor_topology_signature_and_layout_restore() {
+        let sig_dual_a = monitor_topology_signature(&[(0, 0, 1920, 1080), (1920, 0, 2560, 1440)]);
+        let sig_dual_b = monitor_topology_signature(&[(1920, 0, 2560, 1440), (0, 0, 1920, 1080)]);
+        assert_eq!(sig_dual_a, sig_dual_b);
+        let sig_single = monitor_topology_signature(&[(0, 0, 1920, 1080)]);
+
+        let mut desk = Desk::new(crate::config::AppSettings::default());
+        desk.fences.push(Fence {
+            id: 7,
+            title: Some("副屏工作栏".into()),
+            monitor_id: 1,
+            bounds: Rect::new(2000.0, 40.0, 320.0, 240.0),
+            state: FenceState::Expanded,
+            icon_ids: Vec::new(),
+            appearance: FenceAppearance::default(),
+            kind: FenceKind::Manual,
+            scroll: 0.0,
+            storage_path: None,
+            sidebar_collapsed: false,
+            suppressed_paths: Vec::new(),
+        });
+        desk.record_monitor_layout(&sig_dual_a);
+        // 拔掉副屏后夹回主屏
+        desk.fences[0].bounds = Rect::new(20.0, 20.0, 320.0, 240.0);
+        desk.record_monitor_layout(&sig_single);
+        // 重新插回双屏后自动恢复原副屏坐标
+        assert!(desk.restore_monitor_layout(&sig_dual_b));
+        assert_eq!(desk.fences[0].bounds, Rect::new(2000.0, 40.0, 320.0, 240.0));
     }
 }

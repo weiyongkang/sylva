@@ -16,6 +16,7 @@
 
 mod anim;
 mod autostart;
+mod console_ui;
 mod context_menu;
 mod editing;
 mod file_ops;
@@ -59,13 +60,13 @@ pub(crate) use windows::Win32::UI::Input::Ime::{
     CFS_POINT, COMPOSITIONFORM, ImmGetContext, ImmReleaseContext, ImmSetCompositionWindow,
 };
 pub(crate) use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VK_BACK, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP,
+    VK_BACK, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F2, VK_HOME, VK_LEFT, VK_RETURN, VK_RIGHT,
+    VK_UP,
 };
 pub(crate) use windows::Win32::UI::Shell::{
     ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETSTATE, ABM_GETTASKBARPOS, ABS_AUTOHIDE,
-    APPBARDATA, DragQueryFileW, FOS_ALLOWMULTISELECT, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS,
-    FileOpenDialog, HDROP, IFileOpenDialog, IShellItem, IShellItemArray, SHAppBarMessage,
-    SIGDN_FILESYSPATH,
+    APPBARDATA, DragQueryFileW, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, HDROP,
+    IFileOpenDialog, IShellItem, SHAppBarMessage, SIGDN_FILESYSPATH,
 };
 pub(crate) use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, GetSystemMetrics, HMENU, MF_CHECKED,
@@ -76,7 +77,7 @@ pub(crate) use windows::Win32::UI::WindowsAndMessaging::{
 pub(crate) use windows::core::{BOOL, PCWSTR, PWSTR};
 
 pub(crate) use sylva_core::config::AppSettings;
-pub(crate) use sylva_core::drag::DropEffect;
+pub(crate) use sylva_core::drag::{DropEffect, DropOutcome, DropRejectReason, DropRejection};
 pub(crate) use sylva_core::magnet::{
     FreeSides, SNAP_DIST, alignment_guides, settle_move, settle_resize, snap_move, snap_resize,
 };
@@ -85,12 +86,14 @@ pub(crate) use sylva_core::model::{
     Icon, Rect, SidebarPosition, Vec2,
 };
 pub(crate) use sylva_core::storage::DeskStore;
+pub(crate) use sylva_core::sync::SyncDiff;
 pub(crate) use sylva_render::{
     Compositor, ConsoleHit, ConsolePage, ConsoleZone, FenceHit, GRIP_SIZE, GuideLine, HitModel,
     IconHit, ListColumns, OverlayEvent, OverlayWindow, RectF, RenderDevice, ResizeZone, Scene,
-    SceneConsole, SceneEdit, SceneFence, SceneFenceDetail, SceneFenceRow, SceneHud, SceneIcon,
-    Theme, WM_APP_QUIT, WM_SYLVA_INJECT, run_message_loop,
+    SceneConsole, SceneEdit, SceneFence, SceneHud, SceneIcon, SceneToast, Theme, ToastHit,
+    WM_APP_QUIT, WM_SYLVA_DESKTOP_CHANGED, WM_SYLVA_INJECT, run_message_loop,
 };
+pub(crate) use sylva_shell::desktop_watch::DesktopWatcher;
 pub(crate) use sylva_shell::icons::IconData;
 pub(crate) use sylva_shell::items::DesktopItem;
 pub(crate) use sylva_shell::takeover::DesktopHierarchy;
@@ -127,28 +130,14 @@ pub(crate) const ICON_EXTRACT_SIZE: u32 = 96;
 
 // 右键菜单项 ID（分段避免冲突）。
 
-// ---- 控制中心（桌面组件 + 栅栏管理）布局常量（DIP，× scale 变物理像素）----
-/// 控制台面板默认宽度（用户拖边缘缩放后由 `desk.console_size` 覆盖）。
+// ---- 控制中心布局常量（DIP，× scale 变物理像素）----
 /// 控制台面板最小宽/高（缩放钳制，避免缩到无法交互）。
-pub(crate) const CONSOLE_MIN_W: f32 = 420.0;
-pub(crate) const CONSOLE_MIN_H: f32 = 170.0;
+pub(crate) const CONSOLE_MIN_W: f32 = 540.0;
+pub(crate) const CONSOLE_MIN_H: f32 = 360.0;
 /// 控制台与屏幕右/上边距（未拖动时的默认摆放位置）。
 pub(crate) const CONSOLE_MARGIN: f32 = 24.0;
-/// 标题栏高度（拖动把手；关闭按钮位于其中）。
-pub(crate) const CONSOLE_TITLE_H: f32 = 40.0;
-/// 关闭按钮边长。
-pub(crate) const CONSOLE_CLOSE_W: f32 = 32.0;
-/// 待办列表距面板左右的内边距。
-pub(crate) const CONSOLE_PAD: f32 = 12.0;
-/// 折叠胶囊高度（始终可见的控制中心入口）。
-pub(crate) const CONSOLE_PILL_H: f32 = 34.0;
-/// 组件页：添加按钮高度。
-pub(crate) const CONSOLE_ADD_BTN_H: f32 = 34.0;
-/// 栅栏管理页：每行高度。
+/// 栅栏管理页：左侧导航每行高度。
 pub(crate) const CONSOLE_FENCE_ROW_H: f32 = 36.0;
-/// 栅栏管理页：最多同时显示的行数（超出滚动）。
-/// 栅栏管理页：选中栅栏详情区高度。
-pub(crate) const CONSOLE_FENCE_DETAIL_H: f32 = 660.0;
 /// 背景色调预设（标签, RGB 0..1）：菜单项顺序即此处顺序（+1 起）。
 pub(crate) const TINT_PRESETS: &[(&str, [f32; 3])] = &[
     ("蓝", [0.32, 0.55, 0.95]),
@@ -223,6 +212,8 @@ pub(crate) struct Runtime {
     pub(crate) item_index: HashMap<String, usize>,
     /// item id → 已上传的位图 id。
     pub(crate) bitmap_ids: HashMap<String, u64>,
+    /// 单调递增位图 ID 分配器（永不复用已删除项 ID，防止 GPU IconStore 纹理碰撞）。
+    pub(crate) next_bitmap_id: u64,
     pub(crate) compositor: Compositor,
     pub(crate) theme: Theme,
     pub(crate) vw: f32,
@@ -236,8 +227,10 @@ pub(crate) struct Runtime {
     pub(crate) hover: Option<(usize, usize)>,
     /// 最近一次光标位置（虚拟屏幕物理坐标）；侧边栏 Dock 放大据此连续计算。
     pub(crate) cursor: Option<(f32, f32)>,
-    /// 当前选中的图标集合（框选 / Ctrl 单击多选，如资源管理器）。空 = 无选中。
+    /// 当前选中的图标集合（框选 / Ctrl 单击多选 / Shift 连选，如资源管理器）。空 = 无选中。
     pub(crate) selected: Vec<(usize, usize)>,
+    /// Shift+单击连选锚点（所属栅栏下标, model 图标下标）。
+    pub(crate) select_anchor: Option<(usize, usize)>,
     /// 框选橡皮筋矩形（所属栅栏下标 + 物理像素矩形）；None = 未在框选。
     pub(crate) select_band: Option<(usize, RectF)>,
     /// overlay 窗口句柄（右键菜单 owner / 就地编辑框父窗口）。
@@ -305,6 +298,103 @@ pub(crate) struct Runtime {
     /// 控制中心左侧栅栏列表的可视矩形与滚动范围（上一帧场景回写，滚轮判定用）。
     pub(crate) console_list_view: Option<RectF>,
     pub(crate) fence_scroll_max: f32,
+    /// 正在拖动/缩放的栅栏下标（绘制抬升用；FenceDragEnd 清除）。
+    pub(crate) active_drag_fence: Option<usize>,
+    /// 底部撤销 toast；None = 不显示。3s 后由 overlay 定时器清除。
+    pub(crate) toast: Option<Toast>,
+    /// 桌面目录变动监听（事件驱动收件箱同步）；None = 监听不可用，退回 4s 轮询。
+    pub(crate) desktop_watcher: Option<DesktopWatcher>,
+    /// 周期同步是否已在后台执行（避免 4s 定时器叠加线程）。
+    pub(crate) sync_inflight: bool,
+    /// 当前后台同步开始时间（超时兜底，防止消息被模态循环丢弃后永久 inflight）。
+    pub(crate) sync_started: Option<Instant>,
+    /// 后台同步代次：防止超时后新旧线程竞态乱序应用。
+    pub(crate) sync_gen: u64,
+    /// 当前目录不可用的门户栅栏 ID 集合（渲染与控制中心据此显示“目录不可用”提示）。
+    pub(crate) portal_unavailable: std::collections::HashSet<u64>,
+    /// 上一次光标所在的栅栏下标（用于 CursorMove 降噪，仅在进出栅栏时重绘滚动条）。
+    pub(crate) last_hovered_fence: Option<usize>,
+    /// 折叠/展开视觉高度补间（一次一个栅栏）。
+    pub(crate) fold_anim: Option<FoldAnim>,
+    /// 控制中心二次确认删除态：Some(fence_id) 表示正在确认删除该栅栏。
+    pub(crate) confirm_delete_fence: Option<u64>,
+    /// 控制中心栅栏头卡标题矩形（用于面板内就地重命名）。
+    pub(crate) console_rename_rect: Option<RectF>,
+    /// 应用数据目录（exe 同级 data/，供诊断页一键打开）。
+    pub(crate) data_dir: PathBuf,
+    /// 当前因“折叠悬停自动展开”而临时展开的栅栏下标。
+    pub(crate) peek_unfold: Option<usize>,
+    /// 待触发的悬停展开/卷回动作 `(fence_idx, true=展开 / false=卷回)`。
+    pub(crate) peek_pending: Option<(usize, bool)>,
+    /// 顶部浮层搜索条当前查询串（None = 未开启搜索）。
+    pub(crate) search_query: Option<String>,
+    /// 搜索条 IME 正在组合中的预编辑串。
+    pub(crate) search_comp: String,
+    /// 全局搜索下拉结果列表当前键盘选中下标。
+    pub(crate) search_selected: usize,
+    /// 全局搜索下拉结果列表当前鼠标悬停下标。
+    pub(crate) search_hover: Option<usize>,
+    /// 最近一次生效的显示器拓扑签名（用于拔插屏幕前先保存旧拓扑布局）。
+    pub(crate) last_topology_sig: String,
+    /// 控制中心快捷键页正在录制的全局热键动作。
+    pub(crate) recording_hotkey: Option<sylva_core::config::HotkeyAction>,
+    /// 注册失败（与系统/其他软件冲突）的全局热键 ID 集合。
+    pub(crate) hotkey_conflicts: std::collections::HashSet<i32>,
+}
+
+impl Runtime {
+    /// 分配一个全局唯一的 GPU 位图 ID。
+    pub(crate) fn alloc_bitmap_id(&mut self) -> u64 {
+        let id = self.next_bitmap_id;
+        self.next_bitmap_id = self.next_bitmap_id.saturating_add(1);
+        id
+    }
+
+    /// 保持 `last_layout_h` 长度与 `desk.fences` 一致（增删栅栏后调用）。
+    pub(crate) fn sync_layout_h_len(&mut self) {
+        self.last_layout_h.resize(self.desk.fences.len(), 0.0);
+    }
+}
+
+/// Watchdog RAII 守卫：确保 `handle_event` 的任何早退路径都自动回到 `IDLE`，
+/// 防止 `ENTER` 阶段泄漏造成 `data/logs/hang.log` 误报 `STALL`。
+struct WatchdogIdleGuard;
+
+impl Drop for WatchdogIdleGuard {
+    fn drop(&mut self) {
+        watchdog::idle();
+    }
+}
+
+/// 模态弹窗/菜单/拖拽守卫：进入模态前切 `MODAL`，离开自动恢复 `HANDLE`。
+pub(crate) struct WatchdogModalGuard;
+
+impl WatchdogModalGuard {
+    pub(crate) fn enter() -> Self {
+        watchdog::phase(watchdog::MODAL);
+        Self
+    }
+}
+
+impl Drop for WatchdogModalGuard {
+    fn drop(&mut self) {
+        watchdog::phase(watchdog::HANDLE);
+    }
+}
+
+/// 底部轻量反馈（撤销/结果摘要）。
+#[derive(Debug, Clone)]
+pub(crate) struct Toast {
+    pub(crate) text: String,
+    pub(crate) action: ToastAction,
+    pub(crate) until: Instant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ToastAction {
+    Undo,
+    Info,
+    DismissOnboarding,
 }
 
 // 事件处理器再入守卫：`handle_event` 打开模态菜单/属性页（`TrackPopupMenu`、Shell 动词
@@ -486,17 +576,18 @@ fn run(data_dir: &std::path::Path) -> sylva_core::Result<()> {
     drop_target.set_callback(Box::new(move |event| {
         use sylva_shell::drag::DropEvent;
         match event {
-            DropEvent::Enter { fence, .. } | DropEvent::Over { fence, .. } => {
+            DropEvent::Enter { fence, effect } | DropEvent::Over { fence, effect } => {
                 if let Some(fence) = fence {
                     post_overlay_event(
                         drop_hwnd,
                         OverlayEvent::DragHover {
                             fence: Some(fence),
-                            effect: DropEffect::Link,
+                            effect,
                         },
                     );
-                    DropEffect::Link
+                    effect
                 } else {
+                    post_overlay_event(drop_hwnd, OverlayEvent::DragLeave);
                     DropEffect::None
                 }
             }
@@ -504,24 +595,30 @@ fn run(data_dir: &std::path::Path) -> sylva_core::Result<()> {
                 post_overlay_event(drop_hwnd, OverlayEvent::DragLeave);
                 DropEffect::None
             }
-            DropEvent::Drop { fence, paths, .. } => {
+            DropEvent::Drop { fence, outcome } => {
                 let Some(fence) = fence else {
                     post_overlay_event(drop_hwnd, OverlayEvent::DragLeave);
                     return DropEffect::None;
                 };
-                if paths.is_empty() {
+                if outcome.accepted.is_empty() && outcome.rejected.is_empty() {
                     post_overlay_event(drop_hwnd, OverlayEvent::DragLeave);
                     return DropEffect::None;
                 }
+                let effect = if outcome.accepted.is_empty() {
+                    DropEffect::None
+                } else {
+                    outcome.effect
+                };
                 post_overlay_event(
                     drop_hwnd,
                     OverlayEvent::FilesDropped {
                         fence,
-                        paths,
-                        effect: DropEffect::Link,
+                        paths: outcome.accepted,
+                        rejected: outcome.rejected,
+                        effect,
                     },
                 );
-                DropEffect::Link
+                effect
             }
         }
     }));
@@ -531,7 +628,7 @@ fn run(data_dir: &std::path::Path) -> sylva_core::Result<()> {
     // 图标位图也按物理尺寸提取（见 ICON_EXTRACT_SIZE），不再把小图放大导致发糊。
     // 注意：所有 DIP 度量必须**一起**缩放（字号、图标、间距、内边距、列宽、控制台），
     // 只放大文字不放大行距/间距正是「行列间重叠」的根因。
-    let mut theme = Theme::default();
+    let mut theme = base_theme_for_desk(&desk);
     // Per-Monitor v2 下用 overlay 所在显示器的 DPI（系统感知回退则同 GetDpiForSystem）。
     // overlay 已在上一步创建，hwnd 可用。
     let dpi = unsafe { GetDpiForWindow(overlay.hwnd) };
@@ -592,7 +689,7 @@ fn run(data_dir: &std::path::Path) -> sylva_core::Result<()> {
         ic.path = it.path.clone();
         ic.mark_desktop();
         if let Some(p) = it.path.as_deref() {
-            sylva_core::details::enrich(ic, p);
+            file_ops::enrich_icon_from_path(ic, p);
         }
     }
     let mut item_index: HashMap<String, usize> = items
@@ -645,11 +742,13 @@ fn run(data_dir: &std::path::Path) -> sylva_core::Result<()> {
     }
     // 真实高度缓冲：与栅栏一一对应，`build_scene` 每帧回写（移动 desk 前取长度）。
     let last_layout_h = vec![0.0; desk.fences.len()];
+    let next_bitmap_id = items.len() as u64;
     let mut rt = Runtime {
         desk,
         items,
         item_index,
         bitmap_ids,
+        next_bitmap_id,
         compositor,
         theme: theme.clone(),
         vw: vw as f32,
@@ -659,6 +758,7 @@ fn run(data_dir: &std::path::Path) -> sylva_core::Result<()> {
         hover: None,
         cursor: None,
         selected: Vec::new(),
+        select_anchor: None,
         select_band: None,
         hwnd: overlay.hwnd,
         edit: None,
@@ -693,11 +793,41 @@ fn run(data_dir: &std::path::Path) -> sylva_core::Result<()> {
         grid_peek: None,
         console_list_view: None,
         fence_scroll_max: 0.0,
+        active_drag_fence: None,
+        toast: None,
+        desktop_watcher: None,
+        sync_inflight: false,
+        sync_started: None,
+        sync_gen: 0,
+        portal_unavailable: std::collections::HashSet::new(),
+        last_hovered_fence: None,
+        fold_anim: None,
+        confirm_delete_fence: None,
+        console_rename_rect: None,
+        data_dir: data_dir.to_path_buf(),
+        peek_unfold: None,
+        peek_pending: None,
+        search_query: None,
+        search_comp: String::new(),
+        search_selected: 0,
+        search_hover: None,
+        last_topology_sig: String::new(),
+        recording_hotkey: None,
+        hotkey_conflicts: std::collections::HashSet::new(),
     };
+    // 桌面 + 文件夹门户目录变动监听（事件驱动）。失败只告警，4s SyncLibrary 继续兜底。
+    restart_watchers(&mut rt);
+    if rt.desktop_watcher.is_none() {
+        tracing::warn!("桌面图标变动监听启动失败，使用 4s SyncLibrary 轮询兜底");
+    }
     // 原始桌面模式/Quick hide 时不要劫持 Explorer 的桌面右键；栅栏模式才启用。
     unsafe {
         (*rt.overlay_ptr).set_desktop_menu_enabled(true);
+        (*rt.overlay_ptr).set_double_click_hide_enabled(
+            !rt.desk.desktop_mode && rt.desk.settings.double_click_hide,
+        );
     }
+    apply_hotkeys(&mut rt);
     // 启动先归一化布局：旧版本/异常退出可能留下越界 bounds（栅栏左侧被屏幕裁掉）。
     // 再做一次同步；若同步改变了图标数，侧边栏 bounds 需要按新内容重算。
     let mut layout_changed = reanchor_fences(&mut rt);
@@ -706,8 +836,25 @@ fn run(data_dir: &std::path::Path) -> sylva_core::Result<()> {
         // 链接文件夹同步后图标数变了，侧边栏 bounds 需要重新计算（reanchor 时是空的）
         reanchor_fences(&mut rt);
     }
+    let init_sig = current_topology_signature(&rt);
+    rt.last_topology_sig = init_sig.clone();
+    if rt.desk.restore_monitor_layout(&init_sig) {
+        layout_changed = true;
+        reanchor_fences(&mut rt);
+    } else if !rt.desk.monitor_layouts.contains_key(&init_sig) {
+        rt.desk.record_monitor_layout(&init_sig);
+        layout_changed = true;
+    }
     if layout_changed {
         let _ = rt.store.save(&rt.desk);
+    }
+    if !rt.desk.settings.onboarding_dismissed {
+        rt.toast = Some(Toast {
+            text: "Sylva 仅引用不移动磁盘文件 · 右键桌面空白新建栅栏或切回原桌面 · 双击标题折叠"
+                .to_string(),
+            until: Instant::now() + std::time::Duration::from_secs(86400),
+            action: ToastAction::DismissOnboarding,
+        });
     }
     // 高度策略：`bounds.h == 0` 表示未手动缩放，按内容自适应（增删应用自动长高）。
     // 不在此冻结高度——用户拖边缘/角缩放后才落为具体值。
@@ -954,7 +1101,7 @@ fn taskbar_reservation(origin: (f32, f32), work: &Rect) -> Option<(ScreenEdge, f
 ///
 /// 多显示器下按栅栏矩形做 MonitorFromRect，不会像主屏 SPI_GETWORKAREA 那样
 /// 把副屏上的栅栏夹回主屏。失败时退回主屏工作区。
-fn monitor_work_area(rt: &Runtime, rect: &Rect) -> Rect {
+pub(crate) fn monitor_work_area(rt: &Runtime, rect: &Rect) -> Rect {
     use windows::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect,
     };
@@ -1053,16 +1200,41 @@ fn is_popup_dismiss_event(ev: &OverlayEvent) -> bool {
     )
 }
 
-/// 把一个 `OverlayEvent` 投递到 overlay 主线程（OLE 回调不在 App 的借用期内）。
+/// 把一个 `OverlayEvent` 投递到 overlay 主线程（投递失败时立即释放 Box 防泄漏）。
 fn post_overlay_event(hwnd: HWND, event: OverlayEvent) {
-    let boxed = Box::new(event);
-    unsafe {
-        let _ = PostMessageW(
-            Some(hwnd),
-            WM_SYLVA_INJECT,
-            WPARAM(0),
-            LPARAM(Box::into_raw(boxed) as isize),
-        );
+    let raw = Box::into_raw(Box::new(event));
+    let ok = unsafe { PostMessageW(Some(hwnd), WM_SYLVA_INJECT, WPARAM(0), LPARAM(raw as isize)) };
+    if ok.is_err() {
+        unsafe {
+            let _ = Box::from_raw(raw);
+        }
+    }
+}
+
+/// 发起一次后台异步同步（目录枚举与 Path::exists 全部在后台线程完成，不阻塞 UI）。
+fn spawn_background_sync(rt: &mut Runtime) {
+    let stale = rt
+        .sync_started
+        .is_some_and(|t| t.elapsed() > std::time::Duration::from_secs(30));
+    if rt.sync_inflight && !stale {
+        return;
+    }
+    rt.sync_inflight = true;
+    rt.sync_started = Some(Instant::now());
+    rt.sync_gen = rt.sync_gen.saturating_add(1);
+    let snapshot = capture_sync_snapshot(rt);
+    let hwnd_raw = rt.hwnd.0 as isize;
+    if let Err(e) = std::thread::Builder::new()
+        .name("sylva-sync".into())
+        .spawn(move || {
+            let diff = compute_sync_diff(snapshot);
+            let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+            post_overlay_event(hwnd, OverlayEvent::SyncDiff(Box::new(diff)));
+        })
+    {
+        rt.sync_inflight = false;
+        rt.sync_started = None;
+        tracing::warn!(%e, "后台同步线程启动失败，下一周期重试");
     }
 }
 
@@ -1076,38 +1248,148 @@ fn present_now(rt: &mut Runtime) {
     }
 }
 
-/// 处理一个用户交互事件：更新布局 → （按需）重绘 → 生成新命中模型。
-///
-/// 返回 `None` 表示本事件不改变任何可见状态，无需重绘（overlay 保持当前
-/// 命中模型与窗口区域）。这是空闲 CPU/GPU 与桌面闪烁的关键门控：
-/// 无侧边栏时鼠标扫过（`CursorMove`）与 4s 心跳（`SyncLibrary` 无变化）
-/// 都不再触发全量重绘。
+/// 在主线程应用后台同步差异（只做模型/位图注册与镜像消失清理，不枚举目录）。
+fn apply_sync_diff(rt: &mut Runtime, diff: &SyncDiff) -> bool {
+    let mut changed = false;
+    for (id, invalid) in &diff.invalid {
+        if let Some(icon) = rt.desk.icons.get_mut(id)
+            && icon.invalid != *invalid
+        {
+            icon.invalid = *invalid;
+            changed = true;
+        }
+    }
+    let mut removed_candidates = Vec::new();
+    for fence_diff in &diff.fences {
+        let Some(idx) = rt
+            .desk
+            .fences
+            .iter()
+            .position(|f| f.id == fence_diff.fence_id)
+        else {
+            continue;
+        };
+        // 校验栅栏期间未被解除门户或更改目录（防止后台慢同步把旧目录文件注入新栅栏）。
+        let still_matches =
+            rt.desk.fences.get(idx).is_some_and(|f| {
+                f.kind.is_mirrored() && f.storage_path == fence_diff.expected_storage
+            });
+        if !still_matches {
+            rt.portal_unavailable.remove(&fence_diff.fence_id);
+            continue;
+        }
+        let was_unavail = rt.portal_unavailable.contains(&fence_diff.fence_id);
+        if fence_diff.root_available {
+            rt.portal_unavailable.remove(&fence_diff.fence_id);
+        } else {
+            rt.portal_unavailable.insert(fence_diff.fence_id);
+        }
+        if was_unavail != !fence_diff.root_available {
+            changed = true;
+        }
+        if !fence_diff.removed_ids.is_empty() {
+            if let Some(f) = rt.desk.fences.get_mut(idx) {
+                let before_len = f.icon_ids.len();
+                f.icon_ids.retain(|id| !fence_diff.removed_ids.contains(id));
+                if f.icon_ids.len() != before_len {
+                    changed = true;
+                }
+            }
+            removed_candidates.extend(fence_diff.removed_ids.iter().cloned());
+        }
+        for path in &fence_diff.added_paths {
+            let lower = path.to_ascii_lowercase();
+            let suppressed = rt
+                .desk
+                .fences
+                .get(idx)
+                .is_some_and(|f| f.suppressed_paths.iter().any(|p| p == &lower));
+            if suppressed {
+                continue;
+            }
+            if register_fence_item(rt, idx, path) {
+                changed = true;
+            }
+        }
+    }
+    if !removed_candidates.is_empty() {
+        prune_unreferenced_icons(rt, &removed_candidates);
+        let live_bmps: std::collections::HashSet<u64> = rt.bitmap_ids.values().copied().collect();
+        rt.compositor.retain_icons(&live_bmps);
+    }
+    changed
+}
+
+/// 切换栅栏折叠/展开，并启动 160ms 视觉高度补间。
+pub(crate) fn toggle_fence_fold(rt: &mut Runtime, fence: usize) {
+    let Some(current) = rt.desk.fences.get(fence) else {
+        return;
+    };
+    // 侧边栏或无标题栅栏不支持折叠，避免状态与 UI 按钮脱节。
+    if current.appearance.layout == FenceLayout::Sidebar || !current.appearance.show_title {
+        return;
+    }
+    let from_h = rt
+        .last_layout_h
+        .get(fence)
+        .copied()
+        .filter(|&h| h > 1.0)
+        .unwrap_or(current.bounds.h)
+        .max(1.0);
+    let before = rt.desk.clone();
+    if let Some(f) = rt.desk.fences.get_mut(fence) {
+        f.state = if f.state == FenceState::Expanded {
+            FenceState::Folded
+        } else {
+            FenceState::Expanded
+        };
+        f.scroll = 0.0;
+    }
+    if !commit_or_rollback(rt, before, "折叠/展开栅栏") {
+        return;
+    }
+    rt.grid_peek = None;
+    rt.peek_unfold = None;
+    rt.peek_pending = None;
+    unsafe { (*rt.overlay_ptr).cancel_peek_timer() };
+    rt.fold_anim = Some(FoldAnim {
+        fence,
+        from_h,
+        t0: Instant::now(),
+        dur: 0.16,
+    });
+    arm_anim_timer(rt);
+}
+
 fn handle_event(rt: &mut Runtime, ev: OverlayEvent) -> Option<HitModel> {
+    let _wd_guard = WatchdogIdleGuard;
     watchdog::event(watchdog::code(&ev));
     watchdog::phase(watchdog::ENTER);
-    // 空闲修剪门控：除周期性的 `SyncLibrary` 外都算用户活动，刷新时间戳。
-    // `SyncLibrary` 每 4s 触发一次，若算活动则永远「不空闲」，修剪永不执行。
-    if !matches!(ev, OverlayEvent::SyncLibrary) {
+    // 空闲修剪门控：排除周期同步、后台差异应用、目录监听、动画帧与定时消失，
+    // 确保空闲 30s 后 `memory::trim()` 能真实触发。
+    if !matches!(
+        ev,
+        OverlayEvent::SyncLibrary
+            | OverlayEvent::SyncDiff(_)
+            | OverlayEvent::DesktopChanged
+            | OverlayEvent::AnimTick
+            | OverlayEvent::ToastExpired
+    ) {
         rt.last_activity = std::time::Instant::now();
     }
-    // 就地重命名编辑期间，真正的用户交互事件先提交编辑（资源管理器行为：点击别处即确认）。
-    // 只对「用户确实在别处点/拖/滚」的事件提交——定时器（SyncLibrary）与悬停高亮
-    // （HoverEnter/Leave）不算，否则编辑框会被后台同步或鼠标扫过自动关掉，用户根本没
-    // 来得及输入（曾导致重命名看起来完全坏掉）。`EditCommitted` 是注入的「仅重绘」
-    // 事件，此时编辑会话已结束，同样不在此处理。判断复用下方透明度滑块的同一语义。
     if rt.edit.is_some() && is_popup_dismiss_event(&ev) {
         dismiss_edit(rt);
     }
-    // 重绘门控：默认 true（一切改变可见状态的事件照常重绘），
-    // 仅对「可能无事可画」的事件显式置 false。
     let mut redraw = true;
     match ev {
         OverlayEvent::FenceMove { fence, pos } => {
-            // 拖动标题栏：不交叉（无重叠推挤）+ 磁吸吸附 + 限制在虚拟屏幕内。
-            // 直接落到目标（无补间）：视觉 = 模型 = 鼠标位置，拖拽即时跟手；
-            // 且鼠标坐标是整数，拖拽中不存在分数坐标导致的边框发虚。
+            rt.active_drag_fence = Some(fence);
             let (x, y) = pos;
-            let cur = rt.desk.fences.get(fence).map(|f| (f.bounds.w, f.bounds.h));
+            let cur = rt
+                .desk
+                .fences
+                .get(fence)
+                .map(|f| (f.bounds.w, fence_height(rt, fence).max(MIN_FENCE_H)));
             if let Some((w, h)) = cur {
                 // 全局允许叠加时不再推挤其它栅栏，只做屏幕边界夹取。
                 let others = if rt.desk.settings.allow_fence_overlap {
@@ -1147,6 +1429,7 @@ fn handle_event(rt: &mut Runtime, ev: OverlayEvent) -> Option<HitModel> {
             }
         }
         OverlayEvent::FenceResize { fence, zone, rect } => {
+            rt.active_drag_fence = Some(fence);
             // 拖边缘/角标：只动可动边，被其它栅栏挡住时停在交界边（不侵入），
             // 边接近时吸附对齐；锚定边不动，最小尺寸/屏幕边界约束在算法内完成。
             // 直接落到目标（无补间），视觉 = 模型 = 鼠标，即时跟手。
@@ -1199,6 +1482,16 @@ fn handle_event(rt: &mut Runtime, ev: OverlayEvent) -> Option<HitModel> {
             }
             set_drag_feedback(rt, &out, &others, &place);
             if let Some(f) = rt.desk.fences.get_mut(fence) {
+                // 用户手动拖底边/顶角改高度后解除固定行数派生，否则高度会被布局覆盖显得拖不动。
+                if matches!(
+                    zone,
+                    ResizeZone::Bottom
+                        | ResizeZone::BottomRight
+                        | ResizeZone::BottomLeft
+                        | ResizeZone::TopRight
+                ) {
+                    f.appearance.grid_rows = 0;
+                }
                 f.bounds = out;
             }
         }
@@ -1214,6 +1507,7 @@ fn handle_event(rt: &mut Runtime, ev: OverlayEvent) -> Option<HitModel> {
             }
         }
         OverlayEvent::IconDragOut { fence, icon } => {
+            clear_reorder_and_drop_state(rt);
             let key = (fence, icon);
             let ids: Vec<String> = if rt.selected.len() > 1 && rt.selected.contains(&key) {
                 selected_ids(rt)
@@ -1231,31 +1525,38 @@ fn handle_event(rt: &mut Runtime, ev: OverlayEvent) -> Option<HitModel> {
                 .filter_map(|id| rt.desk.icons.get(id).and_then(|ic| ic.path.clone()))
                 .collect();
             if paths.is_empty() {
-                return None;
-            }
-            // 先画一帧“拖拽中”状态，再进入 OLE 模态循环（期间消息被再入守卫丢弃）。
-            rt.dragging_icon = Some((fence, icon));
-            present_now(rt);
-            let copy_only = rt
-                .desk
-                .fences
-                .get(fence)
-                .map(|f| f.kind == FenceKind::DesktopInbox)
-                .unwrap_or(false);
-            let result = if copy_only {
-                sylva_shell::drag::start_drag_copy(rt.hwnd, &paths)
+                // 即使无有效路径可拖出，也放行到尾部重绘以清理拖拽预览态。
             } else {
-                sylva_shell::drag::start_drag(rt.hwnd, &paths)
-            };
-            rt.dragging_icon = None;
-            match result {
-                Ok(effect) => tracing::info!(count = paths.len(), ?effect, "拖出完成"),
-                Err(e) => tracing::warn!("拖出失败: {e}"),
-            }
-            // 拖出可能被目标移动/删除：重新校验引用（失效项标记 invalid，不猜新路径）。
-            let before = rt.desk.clone();
-            if reconcile_fences(rt) {
-                commit_or_rollback(rt, before, "拖出后同步引用");
+                // 先画一帧“拖拽中”状态，再进入 OLE 模态循环（切入 MODAL 防止 watchdog 误报 STALL）。
+                rt.dragging_icon = Some((fence, icon));
+                present_now(rt);
+                let copy_only = rt
+                    .desk
+                    .fences
+                    .get(fence)
+                    .map(|f| f.kind.is_read_only())
+                    .unwrap_or(false)
+                    || (rt.selected.len() > 1
+                        && rt.selected.contains(&key)
+                        && selection_has_read_only(rt));
+                let result = {
+                    let _modal = WatchdogModalGuard::enter();
+                    if copy_only {
+                        sylva_shell::drag::start_drag_copy(rt.hwnd, &paths)
+                    } else {
+                        sylva_shell::drag::start_drag(rt.hwnd, &paths)
+                    }
+                };
+                rt.dragging_icon = None;
+                match result {
+                    Ok(effect) => tracing::info!(count = paths.len(), ?effect, "拖出完成"),
+                    Err(e) => tracing::warn!("拖出失败: {e}"),
+                }
+                // 拖出可能被目标移动/删除：重新校验引用（失效项标记 invalid，不猜新路径）。
+                let before = rt.desk.clone();
+                if reconcile_fences(rt) {
+                    commit_or_rollback(rt, before, "拖出后同步引用");
+                }
             }
         }
         OverlayEvent::IconClassifyDrag {
@@ -1264,16 +1565,19 @@ fn handle_event(rt: &mut Runtime, ev: OverlayEvent) -> Option<HitModel> {
             from,
             icon,
         } => {
-            let source_is_inbox = rt
+            // 从栅栏内排序（GridReorder / SidebarReorder）切入跨栅栏分类时，
+            // 立即清除栅栏内重排预览态，避免源栅栏图标错位或残留悬浮影子。
+            clear_reorder_state(rt);
+            let source_read_only = rt
                 .desk
                 .fences
                 .get(from)
-                .map(|f| f.kind == FenceKind::DesktopInbox)
+                .map(|f| f.kind.is_read_only())
                 .unwrap_or(false);
             let effect = to.and_then(|idx| rt.desk.fences.get(idx)).map(|f| {
                 if f.kind.is_read_only() {
                     DropEffect::None
-                } else if ctrl || source_is_inbox {
+                } else if ctrl || source_read_only {
                     DropEffect::Copy
                 } else {
                     DropEffect::Move
@@ -1283,7 +1587,7 @@ fn handle_event(rt: &mut Runtime, ev: OverlayEvent) -> Option<HitModel> {
             rt.drop_hover = to.zip(effect);
         }
         OverlayEvent::IconClassifyCancel => {
-            rt.drop_hover = None;
+            clear_reorder_and_drop_state(rt);
         }
         OverlayEvent::IconClassifyDrop {
             from,
@@ -1291,86 +1595,131 @@ fn handle_event(rt: &mut Runtime, ev: OverlayEvent) -> Option<HitModel> {
             to,
             ctrl,
         } => {
-            rt.drop_hover = None;
-            let target = rt.desk.fences.get(to)?;
-            if target.kind.is_read_only() {
-                tracing::info!("只读镜像栅栏（收件箱/文件夹门户）拒绝拖入分类");
-                return None;
-            }
-            let target_id = target.id;
-            let key = (from, icon);
-            let ids: Vec<String> = if rt.selected.len() > 1 && rt.selected.contains(&key) {
-                selected_ids(rt)
-            } else {
-                rt.desk
-                    .fences
-                    .get(from)
-                    .and_then(|f| f.icon_ids.get(icon))
-                    .cloned()
-                    .into_iter()
-                    .collect()
-            };
-            if ids.is_empty() {
-                return None;
-            }
-            let before = rt.desk.clone();
-            let action = UndoAction::RestoreItems {
-                items: capture_items(rt, &ids),
-            };
-            let source_inbox = rt
+            // 无论成功、拒绝还是无变更，都必须清除拖拽/重排临时态并走到尾部重新绘制与重建命中模型，
+            // 绝不 `return None` 早退，否则源栅栏重排预览与目标悬停高亮会残留导致画面混乱。
+            clear_reorder_and_drop_state(rt);
+            let target_info = rt
                 .desk
                 .fences
-                .get(from)
-                .map(|f| f.kind == FenceKind::DesktopInbox)
-                .unwrap_or(false);
-            // 桌面收件箱是只读镜像：把它拖到分类栅栏只能是复制引用，不能移出收件箱。
-            let copy = ctrl || source_inbox;
-            let mode = if copy {
-                ClassifyMode::Copy
-            } else {
-                ClassifyMode::Move
-            };
-            record(
-                rt,
-                if copy {
-                    "复制到栅栏"
+                .get(to)
+                .map(|f| (f.id, f.kind.is_read_only()));
+            if let Some((target_id, target_read_only)) = target_info {
+                if target_read_only {
+                    tracing::info!("只读镜像栅栏（收件箱/文件夹门户）拒绝拖入分类");
+                    show_toast(rt, "只读镜像栅栏不可拖入项目", ToastAction::Info);
                 } else {
-                    "移动到栅栏"
-                },
-                action,
-            );
-            match commands::classify_move(&mut rt.desk, &ids, target_id, mode) {
-                Ok(change) => {
-                    if change.ids.is_empty() {
-                        rt.desk = before;
-                        return None;
+                    let key = (from, icon);
+                    let ids: Vec<String> = if rt.selected.len() > 1 && rt.selected.contains(&key) {
+                        selected_ids(rt)
+                    } else {
+                        rt.desk
+                            .fences
+                            .get(from)
+                            .and_then(|f| f.icon_ids.get(icon))
+                            .cloned()
+                            .into_iter()
+                            .collect()
+                    };
+                    if !ids.is_empty() {
+                        let before = rt.desk.clone();
+                        let action = UndoAction::RestoreItems {
+                            items: capture_items(rt, &ids),
+                        };
+                        let source_read_only = rt
+                            .desk
+                            .fences
+                            .get(from)
+                            .map(|f| f.kind.is_read_only())
+                            .unwrap_or(false);
+                        // 只读镜像（收件箱 / 文件夹门户）：拖到分类栅栏只能是复制引用，不能移出源栅栏。
+                        let copy = ctrl || source_read_only;
+                        let mode = if copy {
+                            ClassifyMode::Copy
+                        } else {
+                            ClassifyMode::Move
+                        };
+                        record(
+                            rt,
+                            if copy {
+                                "复制到栅栏"
+                            } else {
+                                "移动到栅栏"
+                            },
+                            action,
+                        );
+                        match commands::classify_move(&mut rt.desk, &ids, target_id, mode) {
+                            Ok(change) => {
+                                if change.ids.is_empty() {
+                                    rt.desk = before;
+                                } else {
+                                    // 成员下标已变化：清理旧选中/悬停/展开态并重算侧边栏或边界。
+                                    rt.selected.clear();
+                                    rt.hover = None;
+                                    rt.grid_peek = None;
+                                    reanchor_fences(rt);
+                                    commit_or_rollback(rt, before, "跨栅栏分类");
+                                    tracing::info!(
+                                        from_fence = from,
+                                        to_fence = to,
+                                        count = change.ids.len(),
+                                        ?mode,
+                                        "图标已分类"
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                rt.desk = before;
+                                tracing::warn!("跨栅栏分类失败: {e}");
+                            }
+                        }
                     }
-                    commit_or_rollback(rt, before, "跨栅栏分类");
-                    tracing::info!(
-                        from_fence = from,
-                        to_fence = to,
-                        count = change.ids.len(),
-                        ?mode,
-                        "图标已分类"
-                    );
-                }
-                Err(e) => {
-                    rt.desk = before;
-                    tracing::warn!("跨栅栏分类失败: {e}");
                 }
             }
         }
-        OverlayEvent::IconClicked { fence, icon, ctrl } => {
-            // 单击选中（如资源管理器）：Ctrl+单击切换该图标（不连续多选），普通单击单选
+        OverlayEvent::IconClicked {
+            fence,
+            icon,
+            ctrl,
+            shift,
+        } => {
+            clear_drag_feedback(rt);
+            // 单击选中（如资源管理器）：Shift+单击范围连选，Ctrl+单击切换多选，普通单击单选。
             let key = (fence, icon);
-            if ctrl {
+            if shift
+                && let Some((af, ai)) = rt.select_anchor
+                && af == fence
+            {
+                let vis = rt.desk.visible_icon_indices(fence);
+                if let (Some(p0), Some(p1)) = (
+                    vis.iter().position(|&idx| idx == ai),
+                    vis.iter().position(|&idx| idx == icon),
+                ) {
+                    let (lo, hi) = if p0 <= p1 { (p0, p1) } else { (p1, p0) };
+                    let range: Vec<(usize, usize)> =
+                        vis[lo..=hi].iter().map(|&idx| (fence, idx)).collect();
+                    if ctrl {
+                        for k in range {
+                            if !rt.selected.contains(&k) {
+                                rt.selected.push(k);
+                            }
+                        }
+                    } else {
+                        rt.selected = range;
+                    }
+                } else {
+                    rt.selected = vec![key];
+                    rt.select_anchor = Some(key);
+                }
+            } else if ctrl {
                 if rt.selected.contains(&key) {
                     rt.selected.retain(|&k| k != key);
                 } else {
                     rt.selected.push(key);
                 }
+                rt.select_anchor = Some(key);
             } else {
                 rt.selected = vec![key];
+                rt.select_anchor = Some(key);
             }
         }
         OverlayEvent::SelectDrag {
@@ -1378,6 +1727,7 @@ fn handle_event(rt: &mut Runtime, ev: OverlayEvent) -> Option<HitModel> {
             rect,
             selected,
         } => {
+            clear_drag_feedback(rt);
             // 框选拖拽：更新选择集合 + 橡皮筋矩形（App 持有，供绘制）
             rt.selected = selected;
             rt.select_band = Some((
@@ -1391,20 +1741,105 @@ fn handle_event(rt: &mut Runtime, ev: OverlayEvent) -> Option<HitModel> {
             ));
         }
         OverlayEvent::SelectEnd => {
+            clear_drag_feedback(rt);
             // 框选结束：清除橡皮筋显示（选择结果保留）
             rt.select_band = None;
         }
         OverlayEvent::CursorMove { x, y } => {
-            // 侧边栏 Dock 放大的连续光标驱动（build_scene 据此每帧算缩放）。
-            // 仅当存在 Dock 栅栏时光标才影响画面 → 无 Dock 时不重绘，
-            // 桌面任意鼠标移动都不再触发全量重绘（闪烁根治）。
             rt.cursor = Some((x, y));
-            redraw = has_sidebar_dock(rt);
+            let cur_fence = fence_under_cursor(rt, x, y);
+            let fence_changed = cur_fence != rt.last_hovered_fence;
+            rt.last_hovered_fence = cur_fence;
+            // 折叠态悬停自动展开：进入开启了 auto_unfold 的折叠栅栏 200ms 后临时展开；
+            // 移出当前临时展开的栅栏 300ms 后自动卷回。
+            if rt.edit.is_none() && rt.active_drag_fence.is_none() {
+                if let Some(cf) = cur_fence
+                    && let Some(f) = rt.desk.fences.get(cf)
+                    && f.state == FenceState::Folded
+                    && f.appearance.show_title
+                    && f.appearance.layout != FenceLayout::Sidebar
+                    && f.appearance.auto_unfold
+                    && rt.peek_unfold != Some(cf)
+                {
+                    if rt.peek_pending != Some((cf, true)) {
+                        rt.peek_pending = Some((cf, true));
+                        unsafe { (*rt.overlay_ptr).schedule_peek_timer(200) };
+                    }
+                } else if let Some(pf) = rt.peek_unfold {
+                    if cur_fence == Some(pf) {
+                        if rt.peek_pending == Some((pf, false)) {
+                            rt.peek_pending = None;
+                            unsafe { (*rt.overlay_ptr).cancel_peek_timer() };
+                        }
+                    } else if rt.peek_pending != Some((pf, false)) {
+                        rt.peek_pending = Some((pf, false));
+                        unsafe { (*rt.overlay_ptr).schedule_peek_timer(300) };
+                    }
+                } else if rt.peek_pending.is_some() {
+                    rt.peek_pending = None;
+                    unsafe { (*rt.overlay_ptr).cancel_peek_timer() };
+                }
+            }
+            // 只有存在开启放大效果的可见侧边栏且光标靠近它，或光标进出栅栏（滚动条悬停显形）才重绘，
+            // 避免普通鼠标移动持续触发全量 D2D 重绘。
+            redraw = fence_changed || cursor_near_active_sidebar(rt, x, y);
         }
         OverlayEvent::CursorLeave => {
-            // 光标离开窗口：清除 Dock 放大（下一帧全部恢复 1.0）。
+            let had_hover = rt.last_hovered_fence.take().is_some();
+            let had_sidebar = rt
+                .cursor
+                .is_some_and(|(x, y)| cursor_near_active_sidebar(rt, x, y));
             rt.cursor = None;
-            redraw = has_sidebar_dock(rt);
+            if let Some(pf) = rt.peek_unfold
+                && rt.peek_pending != Some((pf, false))
+            {
+                rt.peek_pending = Some((pf, false));
+                unsafe { (*rt.overlay_ptr).schedule_peek_timer(300) };
+            }
+            redraw = had_hover || had_sidebar;
+        }
+        OverlayEvent::PeekTimer => {
+            if let Some((fence, unfold)) = rt.peek_pending.take() {
+                if unfold {
+                    if rt
+                        .desk
+                        .fences
+                        .get(fence)
+                        .is_some_and(|f| f.state == FenceState::Folded && f.appearance.auto_unfold)
+                        && rt.last_hovered_fence == Some(fence)
+                    {
+                        let from_h = rt
+                            .last_layout_h
+                            .get(fence)
+                            .copied()
+                            .filter(|&h| h > 1.0)
+                            .unwrap_or(40.0);
+                        rt.peek_unfold = Some(fence);
+                        rt.fold_anim = Some(FoldAnim {
+                            fence,
+                            from_h,
+                            t0: Instant::now(),
+                            dur: 0.16,
+                        });
+                        arm_anim_timer(rt);
+                    }
+                } else if rt.peek_unfold == Some(fence) && rt.last_hovered_fence != Some(fence) {
+                    let from_h = rt
+                        .last_layout_h
+                        .get(fence)
+                        .copied()
+                        .filter(|&h| h > 1.0)
+                        .unwrap_or(160.0);
+                    rt.peek_unfold = None;
+                    rt.fold_anim = Some(FoldAnim {
+                        fence,
+                        from_h,
+                        t0: Instant::now(),
+                        dur: 0.16,
+                    });
+                    arm_anim_timer(rt);
+                }
+            }
         }
         OverlayEvent::HoverEnter { fence, icon } => {
             rt.hover = Some((fence, icon));
@@ -1449,36 +1884,85 @@ fn handle_event(rt: &mut Runtime, ev: OverlayEvent) -> Option<HitModel> {
         OverlayEvent::FilesDropped {
             fence,
             paths,
+            rejected,
             effect,
         } => {
             rt.drop_hover = None;
-            tracing::info!(fence, count = paths.len(), ?effect, "OLE 拖入");
-            let target = rt.desk.fences.get(fence)?;
-            if target.kind.is_read_only() {
-                tracing::info!(fence, "只读镜像栅栏（收件箱/文件夹门户）拒绝拖入");
-                return None;
-            }
-            // 单个文件夹拖入普通栅栏：让用户选择“文件夹图标”或“文件夹门户”。
-            if target.kind == FenceKind::Manual && paths.len() == 1 && Path::new(&paths[0]).is_dir()
-            {
-                match drop_folder_menu(rt.hwnd) {
-                    Some(DropFolderAction::FolderIcon) => {
-                        let before = rt.desk.clone();
-                        add_paths_to_fence(rt, fence, &paths);
-                        commit_or_rollback(rt, before, "拖入文件夹图标");
+            tracing::info!(
+                fence,
+                count = paths.len(),
+                rejected = rejected.len(),
+                ?effect,
+                "OLE 拖入"
+            );
+            let target_kind = rt.desk.fences.get(fence).map(|f| f.kind);
+            if let Some(kind) = target_kind {
+                if kind.is_read_only() {
+                    tracing::info!(fence, "只读镜像栅栏（收件箱/文件夹门户）拒绝拖入");
+                } else if paths.is_empty() {
+                    if !rejected.is_empty() {
+                        show_toast(
+                            rt,
+                            format!("拖入失败：{} 项（系统保护或无效路径）", rejected.len()),
+                            ToastAction::Info,
+                        );
                     }
-                    Some(DropFolderAction::FolderPortal) => {
-                        convert_fence_to_portal(rt, fence, &paths[0]);
+                } else if kind == FenceKind::Manual
+                    && paths.len() == 1
+                    && Path::new(&paths[0]).is_dir()
+                {
+                    let choice = {
+                        let _modal = WatchdogModalGuard::enter();
+                        drop_folder_menu(rt.hwnd)
+                    };
+                    match choice {
+                        Some(DropFolderAction::FolderIcon) => {
+                            let before = rt.desk.clone();
+                            let mut outcome = add_paths_to_fence(rt, fence, &paths);
+                            outcome.rejected.extend(rejected);
+                            let saved = commit_or_rollback(rt, before, "拖入文件夹图标");
+                            if saved && !outcome.rejected.is_empty() {
+                                let text = if outcome.accepted.is_empty() {
+                                    format!("拖入失败：{} 项", outcome.rejected.len())
+                                } else {
+                                    format!(
+                                        "已添加 {} 项 · {} 项失败",
+                                        outcome.accepted.len(),
+                                        outcome.rejected.len()
+                                    )
+                                };
+                                show_toast(rt, text, ToastAction::Info);
+                            }
+                        }
+                        Some(DropFolderAction::FolderPortal) => {
+                            convert_fence_to_portal(rt, fence, &paths[0]);
+                        }
+                        None => {}
                     }
-                    None => {}
+                } else {
+                    let before = rt.desk.clone();
+                    let mut outcome = add_paths_to_fence(rt, fence, &paths);
+                    outcome.rejected.extend(rejected);
+                    let saved = commit_or_rollback(rt, before, "拖入添加");
+                    if saved && !outcome.rejected.is_empty() {
+                        tracing::warn!(
+                            accepted = outcome.accepted.len(),
+                            rejected = ?outcome.rejected,
+                            "拖入部分失败"
+                        );
+                        let text = if outcome.accepted.is_empty() {
+                            format!("拖入失败：{} 项", outcome.rejected.len())
+                        } else {
+                            format!(
+                                "已添加 {} 项 · {} 项失败",
+                                outcome.accepted.len(),
+                                outcome.rejected.len()
+                            )
+                        };
+                        show_toast(rt, text, ToastAction::Info);
+                    }
                 }
-                return None;
             }
-            // 拖入任意文件/文件夹/快捷方式：只登记路径引用（位图进 pending_uploads）。
-            // 结构性变更前保存回滚点，save 失败时内存回滚，避免“幽灵项”。
-            let before = rt.desk.clone();
-            add_paths_to_fence(rt, fence, &paths);
-            commit_or_rollback(rt, before, "拖入添加");
         }
         OverlayEvent::DragHover { fence, effect } => {
             rt.drop_hover = fence.map(|fence| (fence, effect));
@@ -1503,10 +1987,11 @@ fn handle_event(rt: &mut Runtime, ev: OverlayEvent) -> Option<HitModel> {
             }
         }
         OverlayEvent::FenceDragEnd { .. } => {
-            // 拖动结束：清掉临时视觉（参考线/尺寸徽标/排序预览），再持久化布局
-            rt.guides.clear();
-            rt.hud = None;
-            rt.grid_reorder = None;
+            // 拖动结束：清掉临时视觉（参考线/尺寸徽标/排序预览/悬停高亮），记录当前多屏拓扑布局再持久化
+            clear_drag_feedback(rt);
+            clear_reorder_and_drop_state(rt);
+            let sig = current_topology_signature(rt);
+            rt.desk.record_monitor_layout(&sig);
             if let Err(e) = rt.store.save(&rt.desk) {
                 tracing::warn!("布局持久化失败: {e}");
             }
@@ -1554,27 +2039,27 @@ fn handle_event(rt: &mut Runtime, ev: OverlayEvent) -> Option<HitModel> {
                 .map(|f| slot_index_at(&rt.theme, f, mx, my))
                 .unwrap_or(icon);
             rt.grid_reorder = None;
-            // 只读镜像（桌面收件箱 / 文件夹门户）的顺序由目录决定，拒绝重排。
+            let fence_id = rt.desk.fences.get(fence).map(|f| f.id);
             let read_only = rt
                 .desk
                 .fences
                 .get(fence)
                 .map(|f| f.kind.is_read_only())
                 .unwrap_or(true);
-            if !read_only && insert != icon {
+            if !read_only
+                && insert != icon
+                && let Some(fid) = fence_id
+            {
                 let before = rt.desk.clone();
-                if let Some(f) = rt.desk.fences.get_mut(fence)
-                    && icon < f.icon_ids.len()
-                {
-                    let id = f.icon_ids.remove(icon);
-                    let adj =
-                        (if insert > icon { insert - 1 } else { insert }).min(f.icon_ids.len());
-                    f.icon_ids.insert(adj, id);
+                let n = rt.desk.fences[fence].icon_ids.len();
+                let dst = if insert > icon { insert - 1 } else { insert }.min(n.saturating_sub(1));
+                if let Ok(true) = commands::reorder_icon(&mut rt.desk, fid, icon, dst) {
+                    commit_or_rollback(rt, before, "栅栏内排序");
                 }
-                commit_or_rollback(rt, before, "栅栏内排序");
             }
         }
         OverlayEvent::FenceClicked { fence } => {
+            clear_drag_feedback(rt);
             // 单击栅栏标题：选中它；控制中心开着就切到该栅栏的设置页（联动）。
             rt.grid_peek = None;
             rt.selected_fence = fence.min(rt.desk.fences.len().saturating_sub(1));
@@ -1586,423 +2071,796 @@ fn handle_event(rt: &mut Runtime, ev: OverlayEvent) -> Option<HitModel> {
             }
         }
         OverlayEvent::FenceDoubleClicked { fence } => {
-            // 双击标题：折叠 / 展开（折叠后高度 = 上下 padding + 一格标题带）。
-            let before = rt.desk.clone();
-            if let Some(f) = rt.desk.fences.get_mut(fence) {
-                let was_expanded = f.state == FenceState::Expanded;
-                f.state = if was_expanded {
-                    FenceState::Folded
-                } else {
-                    FenceState::Expanded
-                };
-                f.scroll = 0.0;
-            }
-            // 折叠时保留用户原来的高度（bounds.h 不动），展开后尺寸原样恢复：
-            // 折叠态的视觉高度由 layout 按"一格标题带"覆盖，不写回 bounds。
-            commit_or_rollback(rt, before, "折叠/展开栅栏");
+            clear_drag_feedback(rt);
+            // 双击标题：折叠 / 展开（带 160ms 视觉高度过渡）。
+            toggle_fence_fold(rt, fence);
         }
-        OverlayEvent::ConsoleClick { zone } => match zone {
-            ConsoleZone::Close => {
-                // 折叠为胶囊（面板始终可见，不再「消失」）；保存开关状态供重启恢复
-                rt.desk.console_open = false;
-                if let Err(e) = rt.store.save(&rt.desk) {
-                    tracing::warn!("控制台状态持久化失败: {e}");
+        OverlayEvent::ConsoleClick { zone } => {
+            clear_drag_feedback(rt);
+            match zone {
+                ConsoleZone::Close => {
+                    rt.confirm_delete_fence = None;
+                    rt.desk.console_open = false;
+                    if let Err(e) = rt.store.save(&rt.desk) {
+                        tracing::warn!("控制台状态持久化失败: {e}");
+                    }
+                    start_panel_tween(rt, 0.0);
                 }
-                start_panel_tween(rt, 0.0);
-            }
-            ConsoleZone::Expand => {
-                // 点击胶囊展开面板
-                rt.desk.console_open = true;
-                if let Err(e) = rt.store.save(&rt.desk) {
-                    tracing::warn!("控制台状态持久化失败: {e}");
+                ConsoleZone::Expand => {
+                    rt.desk.console_open = true;
+                    if let Err(e) = rt.store.save(&rt.desk) {
+                        tracing::warn!("控制台状态持久化失败: {e}");
+                    }
+                    start_panel_tween(rt, 1.0);
                 }
-                start_panel_tween(rt, 1.0);
-            }
-            ConsoleZone::DesktopToggle => {
-                toggle_desktop(rt);
-            }
-            ConsoleZone::NavSystem => {
-                rt.console_page = ConsolePage::System;
-                rt.detail_scroll = 0.0;
-            }
-            ConsoleZone::FenceSelect(i) => {
-                if i < rt.desk.fences.len() {
-                    rt.selected_fence = i;
-                    rt.console_page = ConsolePage::Fence;
+                ConsoleZone::DesktopToggle => {
+                    toggle_desktop(rt);
+                }
+                ConsoleZone::NavSystem => {
+                    rt.console_page = ConsolePage::System;
                     rt.detail_scroll = 0.0;
+                    rt.confirm_delete_fence = None;
                 }
-            }
-            ConsoleZone::QuickHide => toggle_quick_hide(rt),
-            ConsoleZone::ToggleFenceOverlap => {
-                rt.desk.settings.allow_fence_overlap = !rt.desk.settings.allow_fence_overlap;
-                let _ = rt.store.save(&rt.desk);
-            }
-            ConsoleZone::SettingGap(dir) => {
-                let v = rt.desk.settings.fence_gap;
-                let nv = (v + dir as f32 * 4.0).clamp(4.0, 48.0);
-                if (nv - v).abs() > 0.01 {
-                    rt.desk.settings.fence_gap = nv;
-                    let _ = rt.store.save(&rt.desk);
+                ConsoleZone::NavRecovery => {
+                    rt.console_page = ConsolePage::Recovery;
+                    rt.detail_scroll = 0.0;
+                    rt.confirm_delete_fence = None;
                 }
-            }
-            ConsoleZone::SettingInset(dir) => {
-                let v = rt.desk.settings.desktop_inset;
-                let nv = (v + dir as f32 * 4.0).clamp(0.0, 48.0);
-                if (nv - v).abs() > 0.01 {
-                    rt.desk.settings.desktop_inset = nv;
-                    // 安全区变了：重新夹一遍现有栅栏位置（可能往里收），再统一保存。
-                    reanchor_fences(rt);
-                    let _ = rt.store.save(&rt.desk);
-                }
-            }
-            ConsoleZone::ResetConsoleSize => {
-                rt.desk.console_size = None;
-                let _ = rt.store.save(&rt.desk);
-                tracing::info!("控制中心尺寸已重置为屏幕 1/3");
-            }
-            ConsoleZone::ToggleAutostart => {
-                let enable = !rt.desk.settings.autostart;
-                match crate::autostart::set_enabled(enable) {
-                    Ok(()) => {
-                        rt.desk.settings.autostart = enable;
-                        let _ = rt.store.save(&rt.desk);
-                    }
-                    Err(e) => tracing::warn!("开机自启设置失败: {e}"),
-                }
-            }
-            ConsoleZone::RenameFence => {
-                let i = rt
-                    .selected_fence
-                    .min(rt.desk.fences.len().saturating_sub(1));
-                start_inplace_rename(rt, EditTarget::FenceTitle { fence: i });
-            }
-            ConsoleZone::FenceLayout(l) => {
-                let i = rt
-                    .selected_fence
-                    .min(rt.desk.fences.len().saturating_sub(1));
-                if l == FenceLayout::List {
-                    let w = list_auto_width(rt, i);
-                    if let Some(f) = rt.desk.fences.get_mut(i) {
-                        f.appearance.layout = l;
-                        f.bounds.w = w;
-                    }
-                } else if l == FenceLayout::Sidebar {
-                    if let Some(f) = rt.desk.fences.get_mut(i) {
-                        f.appearance.layout = l;
-                        f.sidebar_collapsed = false;
-                        // 停靠到屏幕边缘（侧 = 当前设置的停靠位置），并夹到屏幕内，
-                        // 图标多时高度不超过屏幕（超出滚动），不会跑到屏幕外。
-                        let wa = work_area_rect(rt.origin.0, rt.origin.1, rt.vw, rt.vh);
-                        let b = sidebar_dock_rect(rt.theme.scale, f, &wa);
-                        // 夹在工作区内（任务栏扣除后），下沿不越过任务栏
-                        f.bounds = clamp_sidebar_work_rect(b, wa, f.appearance.sidebar_pos);
-                    }
-                } else if let Some(f) = rt.desk.fences.get_mut(i) {
-                    f.appearance.layout = l;
-                }
-                let _ = rt.store.save(&rt.desk);
-            }
-            ConsoleZone::FenceCellSize(size) => {
-                let i = rt
-                    .selected_fence
-                    .min(rt.desk.fences.len().saturating_sub(1));
-                let s = rt.theme.scale;
-                let vw = rt.vw;
-                // 自动列数时：按旧格宽算当前列数，切档后按新格宽回推宽度，
-                // 保持"列数不变"——否则切到大档会突然少一列、内容溢出。
-                let prev = rt.desk.fences.get(i).map(|f| {
-                    (
-                        f.appearance.cell,
-                        f.appearance.layout,
-                        f.appearance.grid_cols,
-                        f.bounds.w,
-                        f.appearance.padding,
-                    )
-                });
-                if let Some((old_cell, layout, cols, w, pad)) = prev
-                    && let Some(f) = rt.desk.fences.get_mut(i)
-                {
-                    f.appearance.cell = size;
-                    if layout == FenceLayout::Grid && cols == 0 && w > 0.0 {
-                        let old_w =
-                            sylva_core::layout::cell_metrics(old_cell, f.appearance.show_labels, s)
-                                .cell_w;
-                        let new_w =
-                            sylva_core::layout::cell_metrics(size, f.appearance.show_labels, s)
-                                .cell_w;
-                        let n = (((w - 2.0 * pad * s) / old_w).floor() as usize).max(1);
-                        f.bounds.w = (n as f32 * new_w + 2.0 * pad * s)
-                            .min(vw.max(MIN_FENCE_W * s))
-                            .round();
+                ConsoleZone::FenceSelect(i) => {
+                    if i < rt.desk.fences.len() {
+                        rt.selected_fence = i;
+                        rt.console_page = ConsolePage::Fence;
+                        rt.detail_scroll = 0.0;
+                        rt.confirm_delete_fence = None;
                     }
                 }
-                // 档位变了，宽高再按固定行列约束重算一遍。
-                resize_fence_to_grid(rt, i);
-                // 侧边栏 Dock 的厚度由图标尺寸派生，切档后重新停靠一次。
-                if rt
-                    .desk
-                    .fences
-                    .get(i)
-                    .is_some_and(|f| f.appearance.layout == FenceLayout::Sidebar)
-                {
-                    let _ = reanchor_fences(rt);
-                }
-                let _ = rt.store.save(&rt.desk);
-            }
-            ConsoleZone::FenceStyle(style) => {
-                let i = rt
-                    .selected_fence
-                    .min(rt.desk.fences.len().saturating_sub(1));
-                if let Some(f) = rt.desk.fences.get_mut(i) {
-                    f.appearance.bg_style = style;
-                }
-                let _ = rt.store.save(&rt.desk);
-            }
-            ConsoleZone::FenceTint(tint) => {
-                let i = rt
-                    .selected_fence
-                    .min(rt.desk.fences.len().saturating_sub(1));
-                if let Some(f) = rt.desk.fences.get_mut(i) {
-                    f.appearance.tint = tint;
-                }
-                let _ = rt.store.save(&rt.desk);
-            }
-            ConsoleZone::FenceShowTitle(show) => {
-                let i = rt
-                    .selected_fence
-                    .min(rt.desk.fences.len().saturating_sub(1));
-                if let Some(f) = rt.desk.fences.get_mut(i) {
-                    f.appearance.show_title = show;
-                }
-                resize_fence_to_grid(rt, i);
-                let _ = rt.store.save(&rt.desk);
-            }
-            ConsoleZone::FenceOverflow(mode) => {
-                let i = rt
-                    .selected_fence
-                    .min(rt.desk.fences.len().saturating_sub(1));
-                if let Some(f) = rt.desk.fences.get_mut(i) {
-                    f.appearance.overflow = mode;
-                }
-                // 切换后不再是展开态（换行模式没有溢出格）
-                rt.grid_peek = None;
-                let _ = rt.store.save(&rt.desk);
-            }
-            ConsoleZone::FenceShowLabels(show) => {
-                let i = rt
-                    .selected_fence
-                    .min(rt.desk.fences.len().saturating_sub(1));
-                if let Some(f) = rt.desk.fences.get_mut(i) {
-                    f.appearance.show_labels = show;
-                }
-                resize_fence_to_grid(rt, i);
-                let _ = rt.store.save(&rt.desk);
-            }
-            ConsoleZone::FenceIconShape(shape) => {
-                let i = rt
-                    .selected_fence
-                    .min(rt.desk.fences.len().saturating_sub(1));
-                if let Some(f) = rt.desk.fences.get_mut(i) {
-                    f.appearance.icon_shape = shape;
-                }
-                let _ = rt.store.save(&rt.desk);
-            }
-            ConsoleZone::FenceHoverEffect(effect) => {
-                let i = rt
-                    .selected_fence
-                    .min(rt.desk.fences.len().saturating_sub(1));
-                if let Some(f) = rt.desk.fences.get_mut(i) {
-                    f.appearance.hover_effect = effect;
-                }
-                let _ = rt.store.save(&rt.desk);
-            }
-            ConsoleZone::FenceHidden(hidden) => {
-                let i = rt
-                    .selected_fence
-                    .min(rt.desk.fences.len().saturating_sub(1));
-                if let Some(f) = rt.desk.fences.get_mut(i) {
-                    f.appearance.hidden = hidden;
-                }
-                let _ = rt.store.save(&rt.desk);
-            }
-            ConsoleZone::GridPicker(cols, rows) => {
-                let i = rt
-                    .selected_fence
-                    .min(rt.desk.fences.len().saturating_sub(1));
-                if let Some(f) = rt.desk.fences.get_mut(i) {
-                    f.appearance.grid_cols = cols.clamp(1, 8);
-                    f.appearance.grid_rows = rows.clamp(1, 8);
-                }
-                resize_fence_to_grid(rt, i);
-                let _ = rt.store.save(&rt.desk);
-            }
-            ConsoleZone::FenceGridCols(delta) => {
-                let i = rt
-                    .selected_fence
-                    .min(rt.desk.fences.len().saturating_sub(1));
-                if let Some(f) = rt.desk.fences.get_mut(i) {
-                    f.appearance.grid_cols = step_grid_value(f.appearance.grid_cols, delta);
-                }
-                resize_fence_to_grid(rt, i);
-                let _ = rt.store.save(&rt.desk);
-            }
-            ConsoleZone::FenceGridRows(delta) => {
-                let i = rt
-                    .selected_fence
-                    .min(rt.desk.fences.len().saturating_sub(1));
-                if let Some(f) = rt.desk.fences.get_mut(i) {
-                    f.appearance.grid_rows = step_grid_value(f.appearance.grid_rows, delta);
-                }
-                // 行数变化同步改栅栏实际高度；0 = 自动高度。
-                resize_fence_to_grid(rt, i);
-                let _ = rt.store.save(&rt.desk);
-            }
-            ConsoleZone::FenceOpacity(opacity) => {
-                let i = rt
-                    .selected_fence
-                    .min(rt.desk.fences.len().saturating_sub(1));
-                if let Some(f) = rt.desk.fences.get_mut(i) {
-                    f.appearance.fill_opacity = opacity.clamp(0.0, 1.0);
-                }
-                let _ = rt.store.save(&rt.desk);
-            }
-            ConsoleZone::FenceCustomColor => {
-                let i = rt
-                    .selected_fence
-                    .min(rt.desk.fences.len().saturating_sub(1));
-                let initial = rt.desk.fences.get(i).and_then(|f| f.appearance.tint);
-                if let Some(rgb) = pick_tint(rt.hwnd, initial)
-                    && let Some(f) = rt.desk.fences.get_mut(i)
-                {
-                    f.appearance.tint = Some(rgb);
-                }
-                let _ = rt.store.save(&rt.desk);
-            }
-            ConsoleZone::FenceSidebarPos(pos) => {
-                let i = rt
-                    .selected_fence
-                    .min(rt.desk.fences.len().saturating_sub(1));
-                if let Some(f) = rt.desk.fences.get_mut(i) {
-                    f.appearance.sidebar_pos = pos;
-                    // 位置切换：重新停靠到新的一侧（否则只高亮、不移动）
-                    if f.appearance.layout == FenceLayout::Sidebar {
-                        let wa = work_area_rect(rt.origin.0, rt.origin.1, rt.vw, rt.vh);
-                        let b = sidebar_dock_rect(rt.theme.scale, f, &wa);
-                        // 夹在工作区内（任务栏扣除后），下沿不越过任务栏
-                        f.bounds = clamp_sidebar_work_rect(b, wa, f.appearance.sidebar_pos);
+                ConsoleZone::FenceQuickHide(i) => {
+                    if i < rt.desk.fences.len() {
+                        let before = rt.desk.clone();
+                        rt.desk.fences[i].appearance.hidden = !rt.desk.fences[i].appearance.hidden;
+                        commit_or_rollback(rt, before, "切换栅栏显隐");
                     }
                 }
-                let _ = rt.store.save(&rt.desk);
-            }
-            ConsoleZone::AddFence => {
-                // 新建栅栏：空白栅栏（手动成员）或链接文件夹（门户）。
-                match add_fence_menu(rt.hwnd) {
-                    Some(AddFenceAction::Blank) => create_blank_fence(rt),
-                    Some(AddFenceAction::DesktopInbox) => create_desktop_inbox(rt),
-                    Some(AddFenceAction::LinkedFolder) => {
-                        if let Some(dir) = pick_folder(rt.hwnd) {
-                            if let Err(e) = crate::snapshot::snapshot_before(rt, "新增栅栏") {
-                                tracing::warn!("新增栅栏前保存快照失败，取消操作: {e}");
-                                return None;
-                            }
-                            let before = rt.desk.clone();
-                            // 用文件夹名作为栅栏标题
-                            let title = std::path::Path::new(&dir)
-                                .file_name()
-                                .map(|n| n.to_string_lossy().into_owned())
-                                .unwrap_or_else(|| format!("栅栏 {}", rt.desk.next_fence_id()));
-                            let id = rt.desk.next_fence_id();
-                            let s = rt.theme.scale;
-                            let w = 360.0 * s;
-                            let h = 220.0 * s;
-                            let start = Rect::new(80.0 * s, 120.0 * s, w, h);
-                            let others = (0..rt.desk.fences.len())
-                                .map(|j| fence_collision_rect(rt, j))
-                                .collect::<Vec<_>>();
-                            let screen = screen_rect(rt);
-                            let out = settle_move(&start, &others, &screen, fence_gap(rt));
-                            let bounds =
-                                Rect::new(out.x.round(), out.y.round(), w.round(), h.round());
-                            rt.desk.fences.push(Fence {
-                                id,
-                                title: Some(title),
-                                monitor_id: 0,
-                                bounds,
-                                state: FenceState::Expanded,
-                                icon_ids: Vec::new(),
-                                appearance: FenceAppearance::default(),
-                                kind: FenceKind::FolderPortal,
-                                scroll: 0.0,
-                                storage_path: Some(dir),
-                                sidebar_collapsed: false,
-                                suppressed_paths: Vec::new(),
-                            });
-                            rt.selected_fence = rt.desk.fences.len() - 1;
-                            // 立即同步链接文件夹内容
-                            if reconcile_fences(rt) {
-                                tracing::info!("新栅栏已链接文件夹并同步内容");
-                            }
-                            commit_or_rollback(rt, before, "新增栅栏");
+                ConsoleZone::QuickHide => toggle_quick_hide(rt),
+                ConsoleZone::FoldAllFences => {
+                    let before = rt.desk.clone();
+                    let mut changed = false;
+                    for f in &mut rt.desk.fences {
+                        if f.appearance.layout != FenceLayout::Sidebar
+                            && f.appearance.show_title
+                            && f.state != FenceState::Folded
+                        {
+                            f.state = FenceState::Folded;
+                            changed = true;
                         }
                     }
-                    None => {}
+                    if changed && commit_or_rollback(rt, before, "全部收起") {
+                        show_toast(rt, "已收起全部可折叠栅栏", ToastAction::Info);
+                    }
                 }
-            }
-            ConsoleZone::RemoveFence => {
-                // 移出当前选中的栅栏：成员退回未分组区，栅栏删除。
-                // 不删除链接的文件夹（用户数据不受影响）。
-                let i = rt
-                    .selected_fence
-                    .min(rt.desk.fences.len().saturating_sub(1));
-                if i >= rt.desk.fences.len() {
-                    return None;
+                ConsoleZone::ExpandAllFences => {
+                    let before = rt.desk.clone();
+                    let mut changed = false;
+                    for f in &mut rt.desk.fences {
+                        if f.state == FenceState::Folded {
+                            f.state = FenceState::Expanded;
+                            changed = true;
+                        }
+                    }
+                    if changed && commit_or_rollback(rt, before, "全部展开") {
+                        show_toast(rt, "已展开全部栅栏", ToastAction::Info);
+                    }
                 }
-                if let Err(e) = crate::snapshot::snapshot_before(rt, "删除栅栏") {
-                    tracing::warn!("删除栅栏前保存快照失败，取消操作: {e}");
-                    return None;
+                ConsoleZone::TidyFences => {
+                    tidy_all_fences(rt);
                 }
-                let before = rt.desk.clone();
-                if let Some((fence_snapshot, index, items)) = capture_fence(rt, i) {
-                    record(
+                ConsoleZone::ThemeMode(mode) => {
+                    if rt.desk.settings.theme_mode != mode {
+                        let before = rt.desk.clone();
+                        rt.desk.settings.theme_mode = mode;
+                        if commit_or_rollback(rt, before, "切换主题模式") {
+                            refresh_runtime_theme(rt);
+                        }
+                    }
+                }
+                ConsoleZone::UndoLast => {
+                    undo_last(rt);
+                }
+                ConsoleZone::CreateSnapshot => {
+                    match crate::snapshot::snapshot_before(rt, "手动备份") {
+                        Ok(_) => show_toast(rt, "已保存当前桌面快照", ToastAction::Info),
+                        Err(e) => {
+                            tracing::warn!("手动创建快照失败: {e}");
+                            show_toast(rt, "保存快照失败", ToastAction::Info);
+                        }
+                    }
+                }
+                ConsoleZone::RestoreSnapshot(id) => {
+                    if crate::snapshot::restore_by_id(rt, id) {
+                        rt.confirm_delete_fence = None;
+                    }
+                }
+                ConsoleZone::OpenDataDir => {
+                    let dir = rt.data_dir.to_string_lossy().into_owned();
+                    open_folder_in_explorer(&dir);
+                }
+                ConsoleZone::ExportConfig => {
+                    let _modal = WatchdogModalGuard::enter();
+                    if let Some(dest) = pick_export_json(rt.hwnd) {
+                        match serde_json::to_string_pretty(&rt.desk) {
+                            Ok(json) => {
+                                let tmp = format!("{dest}.tmp");
+                                let ok = std::fs::write(&tmp, json.as_bytes())
+                                    .and_then(|()| std::fs::rename(&tmp, &dest));
+                                match ok {
+                                    Ok(()) => {
+                                        show_toast(rt, "已导出 Sylva 布局配置", ToastAction::Info)
+                                    }
+                                    Err(e) => {
+                                        let _ = std::fs::remove_file(&tmp);
+                                        tracing::warn!(dest, "导出配置失败: {e}");
+                                        show_toast(rt, format!("导出失败：{e}"), ToastAction::Info);
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                show_toast(rt, format!("序列化失败：{e}"), ToastAction::Info);
+                            }
+                        }
+                    }
+                }
+                ConsoleZone::ImportConfig => {
+                    let _modal = WatchdogModalGuard::enter();
+                    if let Some(src) = pick_import_json(rt.hwnd) {
+                        match std::fs::read_to_string(&src)
+                            .map_err(|e| e.to_string())
+                            .and_then(|s| {
+                                serde_json::from_str::<Desk>(&s).map_err(|e| e.to_string())
+                            }) {
+                            Ok(parsed) => {
+                                let _ = snapshot::snapshot_before(rt, "导入配置前");
+                                let before = rt.desk.clone();
+                                let mut imported = sylva_core::config::normalize(parsed);
+                                imported.undo = before.undo.clone();
+                                rt.desk = imported;
+                                crate::snapshot::rebuild_runtime_items(rt);
+                                reanchor_fences(rt);
+                                reconcile_fences(rt);
+                                apply_hotkeys(rt);
+                                restart_watchers(rt);
+                                refresh_runtime_theme(rt);
+                                if persist::commit_or_rollback(rt, before, "导入布局配置") {
+                                    show_toast(
+                                        rt,
+                                        "已导入布局配置（可在快照列表随时恢复导入前状态）",
+                                        ToastAction::Info,
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                tracing::warn!(src, "导入配置解析失败: {e}");
+                                show_toast(rt, "导入失败：配置文件格式无效", ToastAction::Info);
+                            }
+                        }
+                    }
+                }
+                ConsoleZone::ToggleFenceOverlap => {
+                    rt.desk.settings.allow_fence_overlap = !rt.desk.settings.allow_fence_overlap;
+                    let _ = rt.store.save(&rt.desk);
+                }
+                ConsoleZone::ToggleLockFences => {
+                    rt.desk.settings.lock_fences = !rt.desk.settings.lock_fences;
+                    let _ = rt.store.save(&rt.desk);
+                    let msg = if rt.desk.settings.lock_fences {
+                        "已锁定栅栏布局（防止误拖/误缩放）"
+                    } else {
+                        "已解锁栅栏布局"
+                    };
+                    show_toast(rt, msg, ToastAction::Info);
+                }
+                ConsoleZone::ToggleDoubleClickHide => {
+                    rt.desk.settings.double_click_hide = !rt.desk.settings.double_click_hide;
+                    unsafe {
+                        (*rt.overlay_ptr).set_double_click_hide_enabled(
+                            !rt.desk.desktop_mode && rt.desk.settings.double_click_hide,
+                        );
+                    }
+                    let _ = rt.store.save(&rt.desk);
+                }
+                ConsoleZone::ToggleSystemIcons => {
+                    rt.desk.settings.show_system_icons = !rt.desk.settings.show_system_icons;
+                    reconcile_fences(rt);
+                    let _ = rt.store.save(&rt.desk);
+                    let msg = if rt.desk.settings.show_system_icons {
+                        "已在桌面收件箱显示「此电脑 / 回收站」"
+                    } else {
+                        "已从桌面收件箱隐藏「此电脑 / 回收站」"
+                    };
+                    show_toast(rt, msg, ToastAction::Info);
+                }
+                ConsoleZone::FenceAutoUnfold(on) => {
+                    let i = rt
+                        .selected_fence
+                        .min(rt.desk.fences.len().saturating_sub(1));
+                    if let Some(f) = rt.desk.fences.get_mut(i) {
+                        f.appearance.auto_unfold = on;
+                    }
+                    let _ = rt.store.save(&rt.desk);
+                }
+                ConsoleZone::RecordHotkey(idx) => {
+                    rt.recording_hotkey = sylva_core::config::HotkeyAction::from_index(idx);
+                    if rt.recording_hotkey.is_some() {
+                        focus_overlay(rt);
+                    }
+                }
+                ConsoleZone::ResetHotkeys => {
+                    rt.recording_hotkey = None;
+                    rt.desk.settings.hotkeys.reset_defaults();
+                    apply_hotkeys(rt);
+                    let _ = rt.store.save(&rt.desk);
+                    show_toast(rt, "已恢复全部默认全局快捷键", ToastAction::Info);
+                }
+                ConsoleZone::ApplyAppearanceToAll => {
+                    let i = rt
+                        .selected_fence
+                        .min(rt.desk.fences.len().saturating_sub(1));
+                    if let Some(fid) = rt.desk.fences.get(i).map(|f| f.id) {
+                        let _ = snapshot::snapshot_before(rt, "同步栅栏外观");
+                        let before = rt.desk.clone();
+                        match commands::apply_appearance_to_all(&mut rt.desk, fid) {
+                            Ok(n) if n > 0 => {
+                                if persist::commit_or_rollback(rt, before, "同步栅栏外观") {
+                                    reanchor_fences(rt);
+                                    show_toast(
+                                        rt,
+                                        format!("已将当前外观应用到其余 {n} 个栅栏"),
+                                        ToastAction::Info,
+                                    );
+                                }
+                            }
+                            Ok(_) => {
+                                show_toast(rt, "所有栅栏已与当前外观一致", ToastAction::Info);
+                            }
+                            Err(e) => {
+                                tracing::warn!("应用外观到全部栅栏失败: {e}");
+                            }
+                        }
+                    }
+                }
+                ConsoleZone::SettingGap(dir) => {
+                    let v = rt.desk.settings.fence_gap;
+                    let nv = (v + dir as f32 * 4.0).clamp(4.0, 48.0);
+                    if (nv - v).abs() > 0.01 {
+                        rt.desk.settings.fence_gap = nv;
+                        let _ = rt.store.save(&rt.desk);
+                    }
+                }
+                ConsoleZone::SettingInset(dir) => {
+                    let v = rt.desk.settings.desktop_inset;
+                    let nv = (v + dir as f32 * 4.0).clamp(0.0, 48.0);
+                    if (nv - v).abs() > 0.01 {
+                        rt.desk.settings.desktop_inset = nv;
+                        // 安全区变了：重新夹一遍现有栅栏位置（可能往里收），再统一保存。
+                        reanchor_fences(rt);
+                        let _ = rt.store.save(&rt.desk);
+                    }
+                }
+                ConsoleZone::ResetConsoleSize => {
+                    rt.desk.console_size = None;
+                    let _ = rt.store.save(&rt.desk);
+                    tracing::info!("控制中心尺寸已重置为屏幕 1/3");
+                }
+                ConsoleZone::ToggleAutostart => {
+                    let enable = !rt.desk.settings.autostart;
+                    match crate::autostart::set_enabled(enable) {
+                        Ok(()) => {
+                            rt.desk.settings.autostart = enable;
+                            let _ = rt.store.save(&rt.desk);
+                        }
+                        Err(e) => tracing::warn!("开机自启设置失败: {e}"),
+                    }
+                }
+                ConsoleZone::ToggleFenceFold => {
+                    let i = rt
+                        .selected_fence
+                        .min(rt.desk.fences.len().saturating_sub(1));
+                    toggle_fence_fold(rt, i);
+                }
+                ConsoleZone::RenameFence => {
+                    let i = rt
+                        .selected_fence
+                        .min(rt.desk.fences.len().saturating_sub(1));
+                    start_inplace_rename_at(
                         rt,
-                        "删除栅栏",
-                        UndoAction::RestoreFence {
-                            fence: Box::new(fence_snapshot),
-                            index,
-                            items,
-                        },
+                        EditTarget::FenceTitle { fence: i },
+                        rt.console_rename_rect,
                     );
                 }
-                let ids: Vec<String> = rt
-                    .desk
-                    .fences
-                    .get(i)
-                    .map(|f| f.icon_ids.clone())
-                    .unwrap_or_default();
-                for id in ids {
-                    rt.desk.move_icon(&id, None);
+                ConsoleZone::GridResetAuto => {
+                    let i = rt
+                        .selected_fence
+                        .min(rt.desk.fences.len().saturating_sub(1));
+                    if let Some(f) = rt.desk.fences.get_mut(i) {
+                        f.appearance.grid_cols = 0;
+                        f.appearance.grid_rows = 0;
+                        f.bounds.h = 0.0;
+                        let _ = rt.store.save(&rt.desk);
+                    }
                 }
-                if i < rt.desk.fences.len() {
-                    rt.desk.fences.remove(i);
+                ConsoleZone::SortFence(by) => {
+                    let i = rt
+                        .selected_fence
+                        .min(rt.desk.fences.len().saturating_sub(1));
+                    if let Some(fid) = rt.desk.fences.get(i).map(|f| f.id) {
+                        let before = rt.desk.clone();
+                        match commands::sort_fence_icons(&mut rt.desk, fid, by) {
+                            Ok(true) => {
+                                if commit_or_rollback(rt, before, "栅栏排序") {
+                                    show_toast(rt, "已重新排序栅栏项目", ToastAction::Info);
+                                }
+                            }
+                            Ok(false) => {}
+                            Err(_) => {
+                                show_toast(rt, "只读镜像栅栏不支持手动排序", ToastAction::Info);
+                            }
+                        }
+                    }
                 }
-                rt.selected_fence = rt
-                    .selected_fence
-                    .saturating_sub(1)
-                    .min(rt.desk.fences.len());
-                commit_or_rollback(rt, before, "删除栅栏");
+                ConsoleZone::OpenPortalFolder => {
+                    let i = rt
+                        .selected_fence
+                        .min(rt.desk.fences.len().saturating_sub(1));
+                    if let Some(dir) = rt.desk.fences.get(i).and_then(|f| f.storage_path.clone()) {
+                        open_folder_in_explorer(&dir);
+                    }
+                }
+                ConsoleZone::DetachPortal => {
+                    let i = rt
+                        .selected_fence
+                        .min(rt.desk.fences.len().saturating_sub(1));
+                    if rt
+                        .desk
+                        .fences
+                        .get(i)
+                        .is_some_and(|f| f.kind == FenceKind::FolderPortal)
+                    {
+                        let _ = crate::snapshot::snapshot_before(rt, "转为普通栅栏");
+                        let before = rt.desk.clone();
+                        let fid = rt.desk.fences[i].id;
+                        rt.desk.fences[i].kind = FenceKind::Manual;
+                        rt.desk.fences[i].storage_path = None;
+                        rt.desk.fences[i].suppressed_paths.clear();
+                        rt.portal_unavailable.remove(&fid);
+                        if commit_or_rollback(rt, before, "转为普通栅栏") {
+                            show_toast(
+                                rt,
+                                "已解除文件夹链接并转为普通栅栏（原目录文件不受影响）",
+                                ToastAction::Info,
+                            );
+                        }
+                    }
+                }
+                ConsoleZone::CleanInvalidRefs => {
+                    let i = rt
+                        .selected_fence
+                        .min(rt.desk.fences.len().saturating_sub(1));
+                    if let Some((fid, read_only, bad_ids)) = rt.desk.fences.get(i).map(|f| {
+                        let ids: Vec<String> = f
+                            .icon_ids
+                            .iter()
+                            .filter(|id| rt.desk.icons.get(*id).is_some_and(|ic| ic.invalid))
+                            .cloned()
+                            .collect();
+                        (f.id, f.kind.is_read_only(), ids)
+                    }) && !read_only
+                        && !bad_ids.is_empty()
+                    {
+                        let before = rt.desk.clone();
+                        let action = UndoAction::RestoreItems {
+                            items: crate::history::capture_items_in_fence(rt, i, &bad_ids),
+                        };
+                        record(rt, "清理失效引用", action);
+                        if let Ok((removed, orphaned)) =
+                            commands::remove_from_fence(&mut rt.desk, fid, &bad_ids)
+                            && !removed.is_empty()
+                        {
+                            prune_unreferenced_icons(rt, &orphaned);
+                            if commit_or_rollback(rt, before, "清理失效引用") {
+                                show_toast(
+                                    rt,
+                                    format!("已清理 {} 个失效引用", removed.len()),
+                                    ToastAction::Undo,
+                                );
+                            }
+                        } else {
+                            rt.desk = before;
+                        }
+                    }
+                }
+                ConsoleZone::FenceLayout(l) => {
+                    let i = rt
+                        .selected_fence
+                        .min(rt.desk.fences.len().saturating_sub(1));
+                    let prev_layout = rt.desk.fences.get(i).map(|f| f.appearance.layout);
+                    if prev_layout == Some(l) {
+                        // 已是目标布局，无需重复改写尺寸。
+                    } else {
+                        let from_h = rt
+                            .last_layout_h
+                            .get(i)
+                            .copied()
+                            .filter(|&h| h > 1.0)
+                            .or_else(|| rt.desk.fences.get(i).map(|f| f.bounds.h))
+                            .unwrap_or(160.0)
+                            .max(1.0);
+                        match l {
+                            FenceLayout::List => {
+                                let w = list_auto_width(rt, i);
+                                if let Some(f) = rt.desk.fences.get_mut(i) {
+                                    f.appearance.layout = l;
+                                    f.sidebar_collapsed = false;
+                                    f.scroll = 0.0;
+                                    f.bounds.w = w;
+                                    // 切到列表时重置为自适应高度（按内容最多 8 行，避免沿用侧边栏/网格旧高度）。
+                                    f.bounds.h = 0.0;
+                                }
+                            }
+                            FenceLayout::Grid => {
+                                let w = grid_auto_width(rt, i);
+                                if let Some(f) = rt.desk.fences.get_mut(i) {
+                                    f.appearance.layout = l;
+                                    f.sidebar_collapsed = false;
+                                    f.scroll = 0.0;
+                                    f.bounds.w = w;
+                                    // 切到网格时重置为自适应高度（按新列数与内容行数或固定行数动态贴合）。
+                                    f.bounds.h = 0.0;
+                                }
+                            }
+                            FenceLayout::Sidebar => {
+                                if let Some(f) = rt.desk.fences.get_mut(i) {
+                                    f.appearance.layout = l;
+                                    f.sidebar_collapsed = false;
+                                    f.scroll = 0.0;
+                                    // 侧边栏不支持折叠，切入时自动展开。
+                                    if f.state == FenceState::Folded {
+                                        f.state = FenceState::Expanded;
+                                    }
+                                    let wa = work_area_rect(rt.origin.0, rt.origin.1, rt.vw, rt.vh);
+                                    let b = sidebar_dock_rect(rt.theme.scale, f, &wa);
+                                    f.bounds =
+                                        clamp_sidebar_work_rect(b, wa, f.appearance.sidebar_pos);
+                                }
+                            }
+                        }
+                        rt.grid_peek = None;
+                        rt.peek_unfold = None;
+                        rt.peek_pending = None;
+                        reanchor_fences(rt);
+                        rt.fold_anim = Some(FoldAnim {
+                            fence: i,
+                            from_h,
+                            t0: Instant::now(),
+                            dur: 0.16,
+                        });
+                        arm_anim_timer(rt);
+                        let sig = current_topology_signature(rt);
+                        rt.desk.record_monitor_layout(&sig);
+                        let _ = rt.store.save(&rt.desk);
+                    }
+                }
+                ConsoleZone::FenceCellSize(size) => {
+                    let i = rt
+                        .selected_fence
+                        .min(rt.desk.fences.len().saturating_sub(1));
+                    let s = rt.theme.scale;
+                    let vw = rt.vw;
+                    // 自动列数时：按旧格宽算当前列数，切档后按新格宽回推宽度，
+                    // 保持"列数不变"——否则切到大档会突然少一列、内容溢出。
+                    let prev = rt.desk.fences.get(i).map(|f| {
+                        (
+                            f.appearance.cell,
+                            f.appearance.layout,
+                            f.appearance.grid_cols,
+                            f.bounds.w,
+                            f.appearance.padding,
+                        )
+                    });
+                    if let Some((old_cell, layout, cols, w, pad)) = prev
+                        && let Some(f) = rt.desk.fences.get_mut(i)
+                    {
+                        f.appearance.cell = size;
+                        if layout == FenceLayout::Grid && cols == 0 && w > 0.0 {
+                            let old_w = sylva_core::layout::cell_metrics(
+                                old_cell,
+                                f.appearance.show_labels,
+                                s,
+                            )
+                            .cell_w;
+                            let new_w =
+                                sylva_core::layout::cell_metrics(size, f.appearance.show_labels, s)
+                                    .cell_w;
+                            let n = (((w - 2.0 * pad * s) / old_w).floor() as usize).max(1);
+                            f.bounds.w = (n as f32 * new_w + 2.0 * pad * s)
+                                .min(vw.max(MIN_FENCE_W * s))
+                                .round();
+                        }
+                    }
+                    // 档位变了，宽高再按固定行列约束重算一遍。
+                    resize_fence_to_grid(rt, i);
+                    // 侧边栏 Dock 的厚度由图标尺寸派生，切档后重新停靠一次。
+                    if rt
+                        .desk
+                        .fences
+                        .get(i)
+                        .is_some_and(|f| f.appearance.layout == FenceLayout::Sidebar)
+                    {
+                        let _ = reanchor_fences(rt);
+                    }
+                    let _ = rt.store.save(&rt.desk);
+                }
+                ConsoleZone::FenceStyle(style) => {
+                    let i = rt
+                        .selected_fence
+                        .min(rt.desk.fences.len().saturating_sub(1));
+                    if let Some(f) = rt.desk.fences.get_mut(i) {
+                        f.appearance.bg_style = style;
+                    }
+                    let _ = rt.store.save(&rt.desk);
+                }
+                ConsoleZone::FenceTint(tint) => {
+                    let i = rt
+                        .selected_fence
+                        .min(rt.desk.fences.len().saturating_sub(1));
+                    if let Some(f) = rt.desk.fences.get_mut(i) {
+                        f.appearance.tint = tint;
+                    }
+                    let _ = rt.store.save(&rt.desk);
+                }
+                ConsoleZone::FenceShowTitle(show) => {
+                    let i = rt
+                        .selected_fence
+                        .min(rt.desk.fences.len().saturating_sub(1));
+                    if let Some(f) = rt.desk.fences.get_mut(i) {
+                        f.appearance.show_title = show;
+                    }
+                    resize_fence_to_grid(rt, i);
+                    let _ = rt.store.save(&rt.desk);
+                }
+                ConsoleZone::FenceOverflow(mode) => {
+                    let i = rt
+                        .selected_fence
+                        .min(rt.desk.fences.len().saturating_sub(1));
+                    if let Some(f) = rt.desk.fences.get_mut(i) {
+                        f.appearance.overflow = mode;
+                    }
+                    // 切换后不再是展开态（换行模式没有溢出格）
+                    rt.grid_peek = None;
+                    let _ = rt.store.save(&rt.desk);
+                }
+                ConsoleZone::FenceShowLabels(show) => {
+                    let i = rt
+                        .selected_fence
+                        .min(rt.desk.fences.len().saturating_sub(1));
+                    if let Some(f) = rt.desk.fences.get_mut(i) {
+                        f.appearance.show_labels = show;
+                    }
+                    resize_fence_to_grid(rt, i);
+                    let _ = rt.store.save(&rt.desk);
+                }
+                ConsoleZone::FenceIconShape(shape) => {
+                    let i = rt
+                        .selected_fence
+                        .min(rt.desk.fences.len().saturating_sub(1));
+                    if let Some(f) = rt.desk.fences.get_mut(i) {
+                        f.appearance.icon_shape = shape;
+                    }
+                    let _ = rt.store.save(&rt.desk);
+                }
+                ConsoleZone::FenceHoverEffect(effect) => {
+                    let i = rt
+                        .selected_fence
+                        .min(rt.desk.fences.len().saturating_sub(1));
+                    if let Some(f) = rt.desk.fences.get_mut(i) {
+                        f.appearance.hover_effect = effect;
+                    }
+                    let _ = rt.store.save(&rt.desk);
+                }
+                ConsoleZone::FenceHidden(hidden) => {
+                    let i = rt
+                        .selected_fence
+                        .min(rt.desk.fences.len().saturating_sub(1));
+                    if let Some(f) = rt.desk.fences.get_mut(i) {
+                        f.appearance.hidden = hidden;
+                    }
+                    let _ = rt.store.save(&rt.desk);
+                }
+                ConsoleZone::FenceHideClassified(hide) => {
+                    let i = rt
+                        .selected_fence
+                        .min(rt.desk.fences.len().saturating_sub(1));
+                    let before = rt.desk.clone();
+                    let changed = if let Some(f) = rt.desk.fences.get_mut(i)
+                        && f.kind == FenceKind::DesktopInbox
+                    {
+                        f.appearance.hide_classified = hide;
+                        true
+                    } else {
+                        false
+                    };
+                    if changed && persist::commit_or_rollback(rt, before, "切换收件箱已归类过滤")
+                    {
+                        rt.selected.clear();
+                        rt.hover = None;
+                        rt.grid_peek = None;
+                        reanchor_fences(rt);
+                    }
+                }
+                ConsoleZone::GridPicker(cols, rows) => {
+                    let i = rt
+                        .selected_fence
+                        .min(rt.desk.fences.len().saturating_sub(1));
+                    if let Some(f) = rt.desk.fences.get_mut(i) {
+                        f.appearance.grid_cols = cols.clamp(1, 8);
+                        f.appearance.grid_rows = rows.clamp(1, 8);
+                    }
+                    resize_fence_to_grid(rt, i);
+                    let _ = rt.store.save(&rt.desk);
+                }
+                ConsoleZone::FenceGridCols(delta) => {
+                    let i = rt
+                        .selected_fence
+                        .min(rt.desk.fences.len().saturating_sub(1));
+                    if let Some(f) = rt.desk.fences.get_mut(i) {
+                        f.appearance.grid_cols = step_grid_value(f.appearance.grid_cols, delta);
+                    }
+                    resize_fence_to_grid(rt, i);
+                    let _ = rt.store.save(&rt.desk);
+                }
+                ConsoleZone::FenceGridRows(delta) => {
+                    let i = rt
+                        .selected_fence
+                        .min(rt.desk.fences.len().saturating_sub(1));
+                    if let Some(f) = rt.desk.fences.get_mut(i) {
+                        f.appearance.grid_rows = step_grid_value(f.appearance.grid_rows, delta);
+                    }
+                    // 行数变化同步改栅栏实际高度；0 = 自动高度。
+                    resize_fence_to_grid(rt, i);
+                    let _ = rt.store.save(&rt.desk);
+                }
+                ConsoleZone::FenceOpacity(opacity) => {
+                    let i = rt
+                        .selected_fence
+                        .min(rt.desk.fences.len().saturating_sub(1));
+                    if let Some(f) = rt.desk.fences.get_mut(i) {
+                        f.appearance.fill_opacity = opacity.clamp(0.0, 1.0);
+                    }
+                    let _ = rt.store.save(&rt.desk);
+                }
+                ConsoleZone::FenceCustomColor => {
+                    let i = rt
+                        .selected_fence
+                        .min(rt.desk.fences.len().saturating_sub(1));
+                    let initial = rt.desk.fences.get(i).and_then(|f| f.appearance.tint);
+                    if let Some(rgb) = pick_tint(rt.hwnd, initial)
+                        && let Some(f) = rt.desk.fences.get_mut(i)
+                    {
+                        f.appearance.tint = Some(rgb);
+                    }
+                    let _ = rt.store.save(&rt.desk);
+                }
+                ConsoleZone::FenceSidebarPos(pos) => {
+                    let i = rt
+                        .selected_fence
+                        .min(rt.desk.fences.len().saturating_sub(1));
+                    if let Some(f) = rt.desk.fences.get_mut(i) {
+                        f.appearance.sidebar_pos = pos;
+                        // 位置切换：重新停靠到新的一侧（否则只高亮、不移动）
+                        if f.appearance.layout == FenceLayout::Sidebar {
+                            let wa = work_area_rect(rt.origin.0, rt.origin.1, rt.vw, rt.vh);
+                            let b = sidebar_dock_rect(rt.theme.scale, f, &wa);
+                            // 夹在工作区内（任务栏扣除后），下沿不越过任务栏
+                            f.bounds = clamp_sidebar_work_rect(b, wa, f.appearance.sidebar_pos);
+                        }
+                    }
+                    let _ = rt.store.save(&rt.desk);
+                }
+                ConsoleZone::AddFence => {
+                    // 新建栅栏：空白栅栏（手动成员）或链接文件夹（门户）。
+                    match add_fence_menu(rt.hwnd) {
+                        Some(AddFenceAction::Blank) => create_blank_fence(rt),
+                        Some(AddFenceAction::DesktopInbox) => create_desktop_inbox(rt),
+                        Some(AddFenceAction::LinkedFolder) => {
+                            if let Some(dir) = pick_folder(rt.hwnd) {
+                                if let Err(e) = crate::snapshot::snapshot_before(rt, "新增栅栏")
+                                {
+                                    tracing::warn!("新增栅栏前保存快照失败，取消操作: {e}");
+                                    return None;
+                                }
+                                let before = rt.desk.clone();
+                                // 用文件夹名作为栅栏标题
+                                let title = std::path::Path::new(&dir)
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| format!("栅栏 {}", rt.desk.next_fence_id()));
+                                let id = rt.desk.next_fence_id();
+                                let s = rt.theme.scale;
+                                let w = 360.0 * s;
+                                let h = 220.0 * s;
+                                let start = Rect::new(80.0 * s, 120.0 * s, w, h);
+                                let others = (0..rt.desk.fences.len())
+                                    .map(|j| fence_collision_rect(rt, j))
+                                    .collect::<Vec<_>>();
+                                let screen = screen_rect(rt);
+                                let out = settle_move(&start, &others, &screen, fence_gap(rt));
+                                let bounds =
+                                    Rect::new(out.x.round(), out.y.round(), w.round(), h.round());
+                                rt.desk.fences.push(Fence {
+                                    id,
+                                    title: Some(title),
+                                    monitor_id: 0,
+                                    bounds,
+                                    state: FenceState::Expanded,
+                                    icon_ids: Vec::new(),
+                                    appearance: FenceAppearance::default(),
+                                    kind: FenceKind::FolderPortal,
+                                    scroll: 0.0,
+                                    storage_path: Some(dir),
+                                    sidebar_collapsed: false,
+                                    suppressed_paths: Vec::new(),
+                                });
+                                rt.selected_fence = rt.desk.fences.len() - 1;
+                                // 立即同步链接文件夹内容
+                                if reconcile_fences(rt) {
+                                    tracing::info!("新栅栏已链接文件夹并同步内容");
+                                }
+                                commit_or_rollback(rt, before, "新增栅栏");
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                ConsoleZone::RemoveFence => {
+                    let i = rt
+                        .selected_fence
+                        .min(rt.desk.fences.len().saturating_sub(1));
+                    if let Some(f) = rt.desk.fences.get(i) {
+                        if f.kind == FenceKind::DesktopInbox {
+                            show_toast(
+                                rt,
+                                "桌面收件箱为系统桌面镜像，不支持删除（可隐藏）",
+                                ToastAction::Info,
+                            );
+                        } else {
+                            rt.confirm_delete_fence = Some(f.id);
+                        }
+                    }
+                }
+                ConsoleZone::ConfirmDeleteFence => {
+                    rt.confirm_delete_fence = None;
+                    let i = rt
+                        .selected_fence
+                        .min(rt.desk.fences.len().saturating_sub(1));
+                    if i < rt.desk.fences.len() {
+                        delete_fence_at(rt, i);
+                    }
+                }
+                ConsoleZone::CancelDeleteFence => {
+                    rt.confirm_delete_fence = None;
+                }
+                ConsoleZone::ChangeStoragePath => {
+                    let i = rt
+                        .selected_fence
+                        .min(rt.desk.fences.len().saturating_sub(1));
+                    let new_dir = {
+                        let _modal = WatchdogModalGuard::enter();
+                        pick_folder(rt.hwnd)
+                    };
+                    if let Some(new_dir) = new_dir {
+                        change_fence_storage(rt, i, &new_dir);
+                    }
+                }
             }
-            ConsoleZone::ChangeStoragePath => {
-                // 更改选中栅栏的存储位置：打开文件夹选择器，移动已有库内项到新路径
-                let i = rt
-                    .selected_fence
-                    .min(rt.desk.fences.len().saturating_sub(1));
-                if let Some(paths) = pick_paths(rt.hwnd)
-                    && let Some(new_dir) = paths.first()
-                {
-                    change_fence_storage(rt, i, new_dir);
-                }
-            }
-        },
+        }
         OverlayEvent::ConsoleControlDrag { zone } => {
             let i = rt
                 .selected_fence
@@ -2027,17 +2885,17 @@ fn handle_event(rt: &mut Runtime, ev: OverlayEvent) -> Option<HitModel> {
             let _ = rt.store.save(&rt.desk);
         }
         OverlayEvent::ConsoleScroll { delta, pos } => {
-            // 光标在左侧栅栏列表上 → 滚列表；否则栅栏页滚右侧设置页。
+            // 光标在左侧栅栏列表上 → 滚列表；否则三页（系统/恢复/栅栏）统一滚右侧卡片区。
             let s = rt.theme.scale;
             let in_list = rt.console_list_view.is_some_and(|r| {
                 pos.0 >= r.x && pos.0 <= r.x + r.w && pos.1 >= r.y && pos.1 <= r.y + r.h
             });
-            if in_list || rt.console_page != ConsolePage::Fence {
+            if in_list {
                 let step = CONSOLE_FENCE_ROW_H * s;
                 let max = rt.fence_scroll_max;
                 rt.fence_scroll = (rt.fence_scroll - (delta as f32 / 120.0) * step).clamp(0.0, max);
             } else {
-                let step = 30.0 * s;
+                let step = 36.0 * s;
                 rt.detail_scroll = (rt.detail_scroll - (delta as f32 / 120.0) * step)
                     .clamp(0.0, rt.detail_scroll_max);
             }
@@ -2046,10 +2904,112 @@ fn handle_event(rt: &mut Runtime, ev: OverlayEvent) -> Option<HitModel> {
             // 控件悬停：存下供下一帧绘制高亮（仅展开面板内上报）
             rt.console_hover = zone;
         }
-        OverlayEvent::KeyDown { vk, ctrl } => {
-            // Ctrl+Z 撤销删除（编辑框内交给编辑逻辑处理，避免抢文本撤销）。
-            if ctrl && vk == b'Z' as u32 && rt.edit.is_none() {
+        OverlayEvent::KeyDown {
+            vk,
+            ctrl,
+            shift,
+            alt,
+        } => {
+            // 1) 快捷键录制模式优先拦截按键。
+            if let Some(action) = rt.recording_hotkey {
+                if vk == VK_ESCAPE.0 as u32 {
+                    rt.recording_hotkey = None;
+                } else if !matches!(vk, 0x10..=0x12 | 0x5B | 0x5C | 0xA0..=0xA5) {
+                    let mut mods = 0u32;
+                    if alt {
+                        mods |= sylva_core::config::HK_MOD_ALT;
+                    }
+                    if ctrl {
+                        mods |= sylva_core::config::HK_MOD_CTRL;
+                    }
+                    if shift {
+                        mods |= sylva_core::config::HK_MOD_SHIFT;
+                    }
+                    if let Some(spec) = sylva_core::config::format_hotkey(mods, vk) {
+                        rt.desk
+                            .settings
+                            .hotkeys
+                            .set_spec(action, Some(spec.clone()));
+                        rt.recording_hotkey = None;
+                        apply_hotkeys(rt);
+                        let _ = rt.store.save(&rt.desk);
+                        let hk_id = hotkey_id_for(action);
+                        let msg = if rt.hotkey_conflicts.contains(&hk_id) {
+                            format!("热键 {spec} 已被其他程序占用，请换一组组合键")
+                        } else {
+                            format!("已更新「{}」为 {spec}", action.label())
+                        };
+                        show_toast(rt, msg, ToastAction::Info);
+                    } else {
+                        show_toast(
+                            rt,
+                            "请同时按下修饰键（Ctrl/Alt/Shift）与字母/数字/F1-F12",
+                            ToastAction::Info,
+                        );
+                    }
+                }
+            } else if rt.search_query.is_some() {
+                // 2) 顶部全局搜索面板激活态：↑↓ 选择下拉结果，Enter 打开选中项，Esc 关闭。
+                if vk == VK_ESCAPE.0 as u32 {
+                    close_search_bar(rt);
+                } else if vk == VK_BACK.0 as u32 {
+                    if let Some(q) = rt.search_query.as_mut() {
+                        q.pop();
+                    }
+                    rt.search_selected = 0;
+                    rt.search_hover = None;
+                } else if vk == VK_UP.0 as u32 {
+                    rt.search_selected = rt.search_selected.saturating_sub(1);
+                } else if vk == VK_DOWN.0 as u32 {
+                    let q = format!(
+                        "{}{}",
+                        rt.search_query.as_deref().unwrap_or_default(),
+                        rt.search_comp
+                    );
+                    let total = crate::scene::collect_search_matches(rt, &q).len().min(8);
+                    if total > 0 {
+                        rt.search_selected = (rt.search_selected + 1).min(total - 1);
+                    }
+                } else if vk == VK_RETURN.0 as u32 {
+                    launch_selected_search_match(rt);
+                    close_search_bar(rt);
+                } else if ctrl && vk == b'F' as u32 {
+                    close_search_bar(rt);
+                }
+            } else if ctrl && vk == b'F' as u32 && rt.edit.is_none() {
+                // 3) Ctrl+F 打开顶部即时搜索条。
+                open_search_bar(rt);
+            } else if ctrl && vk == b'Z' as u32 && rt.edit.is_none() {
                 undo_last(rt);
+            } else if ctrl && vk == b'A' as u32 && rt.edit.is_none() {
+                // 全选当前栅栏（悬停所在栅栏，否则控制中心选中的栅栏）
+                select_all_in_fence(rt);
+            } else if ctrl && vk == b'C' as u32 && rt.edit.is_none() && !rt.selected.is_empty() {
+                let paths = selected_paths(rt);
+                if !paths.is_empty() {
+                    set_clipboard_paths(&paths);
+                    show_toast(
+                        rt,
+                        format!("已复制 {} 项到剪贴板", paths.len()),
+                        ToastAction::Info,
+                    );
+                }
+            } else if ctrl && vk == b'V' as u32 && rt.edit.is_none() {
+                paste_into_active_fence(rt);
+            } else if vk == VK_RETURN.0 as u32 && rt.edit.is_none() && !rt.selected.is_empty() {
+                open_selected(rt);
+            } else if rt.edit.is_none()
+                && (vk == VK_LEFT.0 as u32
+                    || vk == VK_RIGHT.0 as u32
+                    || vk == VK_UP.0 as u32
+                    || vk == VK_DOWN.0 as u32)
+            {
+                navigate_selection(rt, vk, shift);
+            } else if vk == VK_DELETE.0 as u32 && rt.edit.is_none() && !rt.selected.is_empty() {
+                // 只移除引用，不删磁盘文件（与右键「移出栅栏」同义）
+                remove_selected(rt);
+            } else if vk == VK_F2.0 as u32 && rt.edit.is_none() {
+                rename_first_selected(rt);
             } else if vk == VK_ESCAPE.0 as u32 && rt.edit.is_none() && rt.grid_peek.is_some() {
                 // Esc 优先收起溢出的九宫格展开态
                 rt.grid_peek = None;
@@ -2063,7 +3023,17 @@ fn handle_event(rt: &mut Runtime, ev: OverlayEvent) -> Option<HitModel> {
             }
         }
         OverlayEvent::Char { ch } => {
-            edit_char(rt, ch);
+            if let Some(q) = rt.search_query.as_mut() {
+                if ch >= 0x20
+                    && let Some(c) = char::from_u32(ch as u32)
+                {
+                    q.push(c);
+                    rt.search_selected = 0;
+                    rt.search_hover = None;
+                }
+            } else {
+                edit_char(rt, ch);
+            }
         }
         OverlayEvent::EditCaret { x } => {
             // 鼠标点编辑框内文本：光标跳到对应字符（不触发「点击别处提交」，
@@ -2071,14 +3041,19 @@ fn handle_event(rt: &mut Runtime, ev: OverlayEvent) -> Option<HitModel> {
             edit_click(rt, x);
         }
         OverlayEvent::ImeStart => {
-            if let Some(e) = rt.edit.as_mut() {
+            if rt.search_query.is_some() {
+                rt.search_comp.clear();
+            } else if let Some(e) = rt.edit.as_mut() {
                 e.composing = true;
                 e.comp.clear();
                 position_ime_window(rt);
             }
         }
         OverlayEvent::ImeCompose { text, caret } => {
-            if let Some(e) = rt.edit.as_mut() {
+            if rt.search_query.is_some() {
+                rt.search_comp = text;
+                let _ = caret;
+            } else if let Some(e) = rt.edit.as_mut() {
                 e.composing = true;
                 e.comp = text;
                 let _ = caret;
@@ -2086,7 +3061,12 @@ fn handle_event(rt: &mut Runtime, ev: OverlayEvent) -> Option<HitModel> {
             }
         }
         OverlayEvent::ImeResult { text } => {
-            if let Some(e) = rt.edit.as_mut() {
+            if let Some(q) = rt.search_query.as_mut() {
+                q.push_str(&text);
+                rt.search_comp.clear();
+                rt.search_selected = 0;
+                rt.search_hover = None;
+            } else if let Some(e) = rt.edit.as_mut() {
                 e.committing = true;
                 e.commit_ime(&text);
                 e.committing = false;
@@ -2094,18 +3074,36 @@ fn handle_event(rt: &mut Runtime, ev: OverlayEvent) -> Option<HitModel> {
             }
         }
         OverlayEvent::ImeEnd => {
-            if let Some(e) = rt.edit.as_mut() {
+            if rt.search_query.is_some() {
+                rt.search_comp.clear();
+            } else if let Some(e) = rt.edit.as_mut() {
                 e.composing = false;
                 e.comp.clear();
             }
         }
         OverlayEvent::OverlayFocusLost => {
+            clear_drag_feedback(rt);
+            rt.recording_hotkey = None;
             // 焦点离开 overlay：内联编辑失焦（待办输入/便签提交文本，重命名提交）
             dismiss_edit(rt);
         }
         OverlayEvent::ConsoleMove { pos } => {
-            // 拖动标题栏移动面板：记录左上角（原始坐标 + 增量，避免粘连）
-            rt.desk.console_pos = Some(Vec2 { x: pos.0, y: pos.1 });
+            // 拖动标题栏移动面板：夹在虚拟屏内，避免拖出屏幕后找不回来。
+            let (sw, sh) = primary_screen_size();
+            let cur = console_geometry(
+                &rt.desk,
+                &rt.theme,
+                rt.vw,
+                rt.vh,
+                1.0,
+                rt.console_page,
+                sw,
+                sh,
+            );
+            rt.desk.console_pos = Some(Vec2 {
+                x: pos.0.clamp(0.0, (rt.vw - cur.w).max(0.0)),
+                y: pos.1.clamp(0.0, (rt.vh - cur.h).max(0.0)),
+            });
         }
         OverlayEvent::ConsoleDragEnd => {
             // 拖动结束：持久化面板位置
@@ -2114,13 +3112,11 @@ fn handle_event(rt: &mut Runtime, ev: OverlayEvent) -> Option<HitModel> {
             }
         }
         OverlayEvent::ConsoleResize { rect } => {
-            // 拖右/下边缘缩放面板：宽度直接生效；高度换算为「完全展开高度」
-            // （可见高度 = 胶囊高 + (展开高 - 胶囊高) × panel 进度，反解展开高）。
+            // 拖右/下边缘缩放面板：宽度直接生效；高度按 panel 进度反解为完整展开高度。
             let s = rt.theme.scale;
-            let pill_h = CONSOLE_PILL_H * s;
-            let panel = rt.console_anim.panel.max(0.05); // 折叠态按最小进度反解，避免除零
+            let panel = rt.console_anim.panel.max(0.1);
             let full_w = rect.2.max(CONSOLE_MIN_W * s);
-            let full_h = (pill_h + (rect.3 - pill_h) / panel).max(CONSOLE_MIN_H * s);
+            let full_h = (rect.3 / panel).max(CONSOLE_MIN_H * s);
             rt.desk.console_size = Some((full_w, full_h));
         }
         OverlayEvent::ConsoleResizeEnd => {
@@ -2145,24 +3141,66 @@ fn handle_event(rt: &mut Runtime, ev: OverlayEvent) -> Option<HitModel> {
         OverlayEvent::QuickHideToggle => {
             toggle_quick_hide(rt);
         }
+        OverlayEvent::SearchToggle => {
+            if rt.search_query.is_some() {
+                close_search_bar(rt);
+            } else {
+                open_search_bar(rt);
+            }
+        }
+        OverlayEvent::SearchResultClick { fence, icon } => {
+            launch_fence_icon(rt, fence, icon);
+            close_search_bar(rt);
+        }
+        OverlayEvent::SearchResultHover { index } => {
+            rt.search_hover = index;
+            if let Some(idx) = index {
+                rt.search_selected = idx;
+            }
+        }
+        OverlayEvent::ToastAction => {
+            match rt.toast.as_ref().map(|t| t.action) {
+                Some(ToastAction::Undo) => {
+                    undo_last(rt);
+                    tracing::info!("toast 撤销：已恢复上一步删除/移出");
+                }
+                Some(ToastAction::DismissOnboarding) => {
+                    rt.desk.settings.onboarding_dismissed = true;
+                    let _ = rt.store.save(&rt.desk);
+                }
+                _ => {}
+            }
+            clear_toast(rt);
+        }
+        OverlayEvent::ToastExpired => {
+            clear_toast(rt);
+        }
         OverlayEvent::SystemShutdown => {
-            // 系统注销/关机：在进程被终止前恢复真实图标。守卫进程也会兜底，
-            // 但系统关机的进程终止顺序不可控，这里必须同步执行。
+            // 系统注销/关机：同步恢复真实桌面图标（动态查找当前 DefView，防 Explorer 重启失效）。
             rt.hierarchy.restore_icons();
             tracing::warn!("系统注销/关机，已恢复真实桌面图标");
         }
+        OverlayEvent::SystemThemeChanged => {
+            refresh_runtime_theme(rt);
+        }
         OverlayEvent::TrayToggle => {
-            // 托盘图标双击：切换控制中心开合（与 Ctrl+Alt+T 相同）
             let open = !rt.desk.console_open;
             rt.desk.console_open = open;
             let _ = rt.store.save(&rt.desk);
             start_panel_tween(rt, if open { 1.0 } else { 0.0 });
         }
         OverlayEvent::TrayMenu => {
+            let _modal = WatchdogModalGuard::enter();
             handle_tray_menu(rt);
         }
         OverlayEvent::DesktopMenu => {
+            let _modal = WatchdogModalGuard::enter();
             handle_desktop_menu(rt);
+        }
+        OverlayEvent::DesktopDoubleClick => {
+            if !rt.desk.desktop_mode && rt.desk.settings.double_click_hide {
+                toggle_quick_hide(rt);
+            }
         }
         OverlayEvent::EditCommitted => {
             // 就地重命名提交后的注入事件：数据已改好，这里只需让尾部重建场景。
@@ -2184,6 +3222,7 @@ fn handle_event(rt: &mut Runtime, ev: OverlayEvent) -> Option<HitModel> {
                 rt.icon_hover = None;
                 rt.desktop_fade = None;
                 rt.fence_tweens.clear();
+                rt.fold_anim = None;
                 if let Some(pt) = rt.console_anim.panel_tween.take() {
                     rt.console_anim.panel = pt.to;
                 }
@@ -2194,18 +3233,23 @@ fn handle_event(rt: &mut Runtime, ev: OverlayEvent) -> Option<HitModel> {
                 rt.anim_started = None;
             }
         }
-        OverlayEvent::SyncLibrary => {
-            // 双向同步：内部库被外部删除 → 栅栏项移除；链接文件夹增删改名 → 栅栏镜像
-            // （文件夹是事实来源，栅栏即文件夹；有变化才持久化）
-            // 阶段埋点：这一步会枚举目录 / stat 引用路径，若卡住看门狗会记录下来。
-            watchdog::phase(watchdog::SYNC);
-            let changed = reconcile_fences(rt);
-            watchdog::phase(watchdog::HANDLE);
+        OverlayEvent::DesktopChanged => {
+            // 监听线程经防抖后报“有变化”：触发后台异步同步，绝不在 UI 线程阻塞 read_dir / exists。
+            spawn_background_sync(rt);
+            redraw = false;
+        }
+        OverlayEvent::SyncDiff(diff) => {
+            rt.sync_inflight = false;
+            rt.sync_started = None;
+            let before = rt.desk.clone();
+            let changed = apply_sync_diff(rt, &diff);
             if changed {
-                let _ = rt.store.save(&rt.desk);
+                commit_or_rollback(rt, before, "周期同步");
             }
-            // 空闲修剪工作集：启动后用户长时间不操作时，把不再活跃的内存页换出 RAM，
-            // 保持低常驻（任务管理器「内存」列）。用户交互换入后再空闲同样触发；限频避免频繁调用。
+            redraw = changed;
+        }
+        OverlayEvent::SyncLibrary => {
+            spawn_background_sync(rt);
             const IDLE_TRIM_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
             const TRIM_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
             if rt.last_activity.elapsed() >= IDLE_TRIM_AFTER
@@ -2216,8 +3260,7 @@ fn handle_event(rt: &mut Runtime, ev: OverlayEvent) -> Option<HitModel> {
                 memory::trim();
                 watchdog::phase(watchdog::HANDLE);
             }
-            // 无变化不重绘（消除 4s 心跳脉冲）
-            redraw = changed;
+            redraw = false;
         }
         OverlayEvent::DpiChanged { dpi } => {
             // 所在显示器 DPI 变化（Per-Monitor v2）：重算主题缩放（覆盖旧的缩放
@@ -2229,7 +3272,7 @@ fn handle_event(rt: &mut Runtime, ev: OverlayEvent) -> Option<HitModel> {
                 // 无需重画。
                 redraw = false;
             } else {
-                let mut t = Theme::default();
+                let mut t = base_theme_for_desk(&rt.desk);
                 apply_theme_scale(&mut t, scale);
                 rt.theme = t;
                 if let Err(e) = rt.compositor.set_theme(&rt.theme) {
@@ -2242,27 +3285,54 @@ fn handle_event(rt: &mut Runtime, ev: OverlayEvent) -> Option<HitModel> {
             }
         }
         OverlayEvent::DisplayChange => {
-            // 显示拓扑/分辨率变化：重查虚拟屏，重设 overlay 窗口（移动 + 缩放），
-            // 再把超屏栅栏夹回屏内——修复「拔掉显示器/改分辨率后栅栏找不到」。
+            // 多显示器拓扑/分辨率变化（含多屏拔插切换回单屏）：
+            // 1. 先保存旧拓扑下各栅栏位置；
+            // 2. 重设 overlay 虚拟屏尺寸，并按虚拟屏原点偏移平移仍在屏上的栅栏；
+            // 3. 若新拓扑有历史记忆则自动还原，否则夹回存活显示器工作区并消解重叠。
             let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
             let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
             let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) } as u32;
             let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) } as u32;
-            let changed = (vw as f32 - rt.vw).abs() > 0.5
+            let old_origin = rt.origin;
+            let new_origin = (vx as f32, vy as f32);
+            let monitors = enumerate_all_monitors();
+            let new_sig = if monitors.is_empty() {
+                current_topology_signature(rt)
+            } else {
+                sylva_core::model::monitor_topology_signature(&monitors)
+            };
+            let geom_changed = (vw as f32 - rt.vw).abs() > 0.5
                 || (vh as f32 - rt.vh).abs() > 0.5
-                || vx as f32 != rt.origin.0
-                || vy as f32 != rt.origin.1;
-            if changed {
+                || new_origin.0 != old_origin.0
+                || new_origin.1 != old_origin.1;
+            let topo_changed = geom_changed || new_sig != rt.last_topology_sig;
+            if topo_changed {
+                if !rt.last_topology_sig.is_empty() && rt.last_topology_sig != new_sig {
+                    rt.desk.record_monitor_layout(&rt.last_topology_sig);
+                }
                 unsafe { (*rt.overlay_ptr).resize(vx, vy, vw, vh) };
                 rt.vw = vw as f32;
                 rt.vh = vh as f32;
-                rt.origin = (vx as f32, vy as f32);
+                rt.origin = new_origin;
+                // 若虚拟屏原点变化（例如拔掉左侧/上方副屏），平移栅栏保持主屏栅栏物理位置不变。
+                let dx = old_origin.0 - new_origin.0;
+                let dy = old_origin.1 - new_origin.1;
+                if dx.abs() > 0.5 || dy.abs() > 0.5 {
+                    for f in &mut rt.desk.fences {
+                        f.bounds.x += dx;
+                        f.bounds.y += dy;
+                    }
+                    if let Some(p) = rt.desk.console_pos.as_mut() {
+                        p.x += dx;
+                        p.y += dy;
+                    }
+                }
                 // 屏幕尺寸变化后重新计算字体/控件缩放（DPI 不变也要重算）。
                 let dpi = unsafe { GetDpiForWindow(rt.hwnd) };
                 let (primary_w, primary_h) = primary_screen_size();
                 let scale = theme_scale_for(dpi, primary_w as u32, primary_h as u32);
                 if (scale - rt.theme.scale).abs() > 1e-4 {
-                    let mut t = Theme::default();
+                    let mut t = base_theme_for_desk(&rt.desk);
                     apply_theme_scale(&mut t, scale);
                     rt.theme = t;
                     if let Err(e) = rt.compositor.set_theme(&rt.theme) {
@@ -2270,10 +3340,55 @@ fn handle_event(rt: &mut Runtime, ev: OverlayEvent) -> Option<HitModel> {
                     }
                     tracing::info!(dpi, scale, "显示尺寸变化：主题已按新屏幕重新缩放");
                 }
-                if reanchor_fences(rt) {
+                // 控制中心位置同样夹回新虚拟屏内，避免副屏断开后失联。
+                if rt.desk.console_pos.is_some() {
+                    let cur = console_geometry(
+                        &rt.desk,
+                        &rt.theme,
+                        rt.vw,
+                        rt.vh,
+                        1.0,
+                        rt.console_page,
+                        primary_w,
+                        primary_h,
+                    );
+                    if let Some(p) = rt.desk.console_pos.as_mut() {
+                        p.x = p.x.clamp(0.0, (rt.vw - cur.w).max(0.0));
+                        p.y = p.y.clamp(0.0, (rt.vh - cur.h).max(0.0));
+                    }
+                }
+                let restored_topo = rt.desk.restore_monitor_layout(&new_sig);
+                let reanchored = reanchor_fences(rt);
+                let separated = if !rt.desk.settings.allow_fence_overlap {
+                    resolve_overlaps(rt)
+                } else {
+                    false
+                };
+                rt.last_topology_sig = new_sig.clone();
+                if !restored_topo {
+                    rt.desk.record_monitor_layout(&new_sig);
+                }
+                if restored_topo || reanchored || separated || dx.abs() > 0.5 || dy.abs() > 0.5 {
                     let _ = rt.store.save(&rt.desk);
                 }
-                tracing::info!(vx, vy, vw, vh, "显示拓扑变化：overlay 已重设并夹回栅栏");
+                let mon_cnt = monitors.len().max(1);
+                let toast_msg = if restored_topo {
+                    format!("已自动还原 {mon_cnt} 屏布局")
+                } else if mon_cnt == 1 {
+                    "已切换为单屏模式，副屏栅栏已自动移回主屏".to_string()
+                } else {
+                    format!("已检测到 {mon_cnt} 台显示器，栅栏布局已适配")
+                };
+                show_toast(rt, toast_msg, ToastAction::Info);
+                tracing::info!(
+                    vx,
+                    vy,
+                    vw,
+                    vh,
+                    monitors = mon_cnt,
+                    restored_topo,
+                    "显示拓扑变化：overlay 已重设并同步多屏栅栏布局"
+                );
             }
         }
         OverlayEvent::SidebarReorderDrag {
@@ -2282,41 +3397,47 @@ fn handle_event(rt: &mut Runtime, ev: OverlayEvent) -> Option<HitModel> {
             mx,
             my,
         } => {
-            // 侧边栏图标拖动中：记录拖动状态，触发重绘
-            // 排序计算在 build_scene 中基于实际图标位置完成
-            rt.sidebar_reorder = Some((fence, icon, mx, my));
+            if rt
+                .desk
+                .fences
+                .get(fence)
+                .is_some_and(|f| !f.kind.is_read_only())
+            {
+                rt.sidebar_reorder = Some((fence, icon, mx, my));
+            }
             redraw = true;
         }
         OverlayEvent::SidebarReorderEnd { fence, from, to } => {
-            // 侧边栏图标拖动结束：执行重排
             rt.sidebar_reorder = None;
             rt.reorder_slot_order.clear();
             rt.current_icon_positions.clear();
-            if let Some(f) = rt.desk.fences.get_mut(fence)
-                && from < f.icon_ids.len()
-                && to <= f.icon_ids.len()
+            let fence_id = rt.desk.fences.get(fence).map(|f| f.id);
+            let read_only = rt
+                .desk
+                .fences
+                .get(fence)
+                .map(|f| f.kind.is_read_only())
+                .unwrap_or(true);
+            if !read_only
+                && let Some(fid) = fence_id
                 && from != to
             {
-                let id = f.icon_ids.remove(from);
-                let insert_at = if to > from { to - 1 } else { to };
-                f.icon_ids.insert(insert_at, id);
-                let _ = rt.store.save(&rt.desk);
-                tracing::info!(from, to, "侧边栏图标已重排");
+                let before = rt.desk.clone();
+                let n = rt.desk.fences[fence].icon_ids.len();
+                let dst = if to > from { to - 1 } else { to }.min(n.saturating_sub(1));
+                if let Ok(true) = commands::reorder_icon(&mut rt.desk, fid, from, dst) {
+                    commit_or_rollback(rt, before, "侧边栏排序");
+                    tracing::info!(from, dst, "侧边栏图标已重排");
+                }
             }
             redraw = true;
         }
     }
 
-    // 重绘门控落点：无可见变化的事件直接返回 None（overlay 保持当前命中模型
-    // 与区域），省掉一次 build_scene + D2D 全量绘制 + commit。
     if !redraw {
-        watchdog::idle();
         return None;
     }
 
-    // 重新排布 + 重绘 + 生成新命中模型（含区域）。
-    // 高度策略：`bounds.h == 0` 表示未手动缩放，每帧按内容自适应（增删应用自动长高）；
-    // 用户拖角标缩放后 `bounds.h` 变为具体值，高度固定，放不下的图标以 "+N" 提示。
     watchdog::phase(watchdog::SCENE);
     let scene = build_scene(rt, Instant::now());
     let ups = std::mem::take(&mut rt.pending_uploads);
@@ -2324,13 +3445,133 @@ fn handle_event(rt: &mut Runtime, ev: OverlayEvent) -> Option<HitModel> {
     watchdog::phase(watchdog::PRESENT);
     watchdog::frame();
     if let Err(e) = rt.compositor.present(&scene, &upload_refs) {
-        tracing::warn!("重绘失败: {e}");
+        if Compositor::is_device_lost(&e) {
+            tracing::warn!("检测到 GPU 设备丢失，正在自动重建合成器: {e}");
+            if recover_gpu_compositor(rt, &scene) {
+                tracing::info!("GPU 合成器自动恢复成功");
+            }
+        } else {
+            tracing::warn!("重绘失败: {e}");
+        }
     }
     watchdog::phase(watchdog::HIT);
     let model = hit_model_from(&rt.theme, &scene, &rt.desk);
     sync_drop_target(rt, &model);
-    watchdog::idle();
     Some(model)
+}
+
+/// GPU 设备丢失恢复（TDR / 驱动更新 / 休眠 / RDP 重连）：重建合成器并重传全部存活位图。
+fn recover_gpu_compositor(rt: &mut Runtime, scene: &Scene) -> bool {
+    let device = match RenderDevice::new() {
+        Ok(d) => d,
+        Err(e) => {
+            tracing::error!("重建 RenderDevice 失败: {e}");
+            return false;
+        }
+    };
+    let compositor = match Compositor::new(device, rt.hwnd, rt.theme.clone()) {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::error!("重建 Compositor 失败: {e}");
+            return false;
+        }
+    };
+    rt.compositor = compositor;
+    let mut reuploads = Vec::new();
+    for (id, &bmp_id) in &rt.bitmap_ids {
+        if let Some(&idx) = rt.item_index.get(id)
+            && let Some(item) = rt.items.get(idx)
+            && let Ok(data) = sylva_shell::icons::extract_icon(item, ICON_EXTRACT_SIZE)
+        {
+            reuploads.push((bmp_id, data));
+        }
+    }
+    let refs: Vec<(u64, &IconData)> = reuploads.iter().map(|(id, d)| (*id, d)).collect();
+    rt.compositor.present(scene, &refs).is_ok()
+}
+
+/// 重新计算运行时深/浅色主题并同步到合成器（响应系统切换或控制中心主题切换）。
+pub(crate) fn refresh_runtime_theme(rt: &mut Runtime) {
+    let scale = rt.theme.scale;
+    let mut theme = base_theme_for_desk(&rt.desk);
+    apply_theme_scale(&mut theme, scale);
+    rt.theme = theme.clone();
+    if let Err(e) = rt.compositor.set_theme(&theme) {
+        tracing::warn!("刷新主题文本格式失败: {e}");
+    }
+}
+
+/// 根据配置与系统主题返回未缩放的基础 Theme。
+pub(crate) fn base_theme_for_desk(desk: &Desk) -> Theme {
+    match desk.settings.theme_mode {
+        sylva_core::config::ThemeMode::Dark => Theme::dark(),
+        sylva_core::config::ThemeMode::Light => Theme::light(),
+        sylva_core::config::ThemeMode::System => {
+            if crate::scene::system_dark_mode() {
+                Theme::dark()
+            } else {
+                Theme::light()
+            }
+        }
+    }
+}
+
+/// 在资源管理器中打开指定文件夹（数据目录或文件夹门户路径）。
+pub(crate) fn open_folder_in_explorer(path: &str) {
+    if path.is_empty() {
+        return;
+    }
+    if let Err(e) = std::process::Command::new("explorer.exe").arg(path).spawn() {
+        tracing::warn!(path, "打开文件夹失败: {e}");
+    }
+}
+
+/// 一键整理全部可见非侧边栏栅栏：按列流式排布进主屏安全区，保持用户尺寸与设定间距。
+fn tidy_all_fences(rt: &mut Runtime) {
+    let visible: Vec<usize> = rt
+        .desk
+        .fences
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| !f.appearance.hidden && f.appearance.layout != FenceLayout::Sidebar)
+        .map(|(i, _)| i)
+        .collect();
+    if visible.is_empty() {
+        show_toast(rt, "没有可整理显示的栅栏", ToastAction::Info);
+        return;
+    }
+    let _ = crate::snapshot::snapshot_before(rt, "整理全部栅栏");
+    let before = rt.desk.clone();
+    let wa = work_area_rect(rt.origin.0, rt.origin.1, rt.vw, rt.vh);
+    let inset = desktop_inset(rt);
+    let gap = fence_gap(rt);
+    let place = Rect::new(
+        wa.x + inset,
+        wa.y + inset,
+        (wa.w - 2.0 * inset).max(200.0),
+        (wa.h - 2.0 * inset).max(200.0),
+    );
+    let mut cx = place.x;
+    let mut cy = place.y;
+    let mut col_w = 0.0f32;
+    for i in visible {
+        let w = rt.desk.fences[i].bounds.w.max(MIN_FENCE_W * rt.theme.scale);
+        let h = fence_height(rt, i).max(MIN_FENCE_H * rt.theme.scale);
+        if cy > place.y && cy + h > place.bottom() {
+            cx += col_w + gap;
+            cy = place.y;
+            col_w = 0.0;
+        }
+        let nx = cx.clamp(place.x, (place.right() - w).max(place.x));
+        let ny = cy.clamp(place.y, (place.bottom() - h).max(place.y));
+        rt.desk.fences[i].bounds.x = nx.round();
+        rt.desk.fences[i].bounds.y = ny.round();
+        cy += h + gap;
+        col_w = col_w.max(w);
+    }
+    if commit_or_rollback(rt, before, "整理全部栅栏") {
+        show_toast(rt, "已自动整理全部栅栏布局", ToastAction::Info);
+    }
 }
 
 /// 把命中模型中的栅栏矩形同步给 OLE 拖放目标（屏幕坐标 = 虚拟坐标 + overlay 原点）。
@@ -2363,16 +3604,37 @@ fn sync_drop_target(rt: &Runtime, model: &HitModel) {
     target.set_fences(fences);
 }
 
-/// 是否存在侧边栏 Dock 栅栏（决定 `CursorMove` 是否需要驱动重绘）。
-fn has_sidebar_dock(rt: &Runtime) -> bool {
-    rt.desk
-        .fences
-        .iter()
-        .any(|f| f.appearance.layout == FenceLayout::Sidebar)
+/// 光标是否位于某可见栅栏内（返回栅栏下标），用于控制悬停滚动条进出重绘。
+fn fence_under_cursor(rt: &Runtime, x: f32, y: f32) -> Option<usize> {
+    rt.desk.fences.iter().enumerate().rev().find_map(|(i, f)| {
+        if f.appearance.hidden {
+            return None;
+        }
+        let h = rt.last_layout_h.get(i).copied().unwrap_or(f.bounds.h);
+        (x >= f.bounds.x && x <= f.bounds.x + f.bounds.w && y >= f.bounds.y && y <= f.bounds.y + h)
+            .then_some(i)
+    })
+}
+
+/// 光标是否靠近开启了放大效果的可见侧边栏 Dock（仅此场景需逐像素重绘）。
+fn cursor_near_active_sidebar(rt: &Runtime, x: f32, y: f32) -> bool {
+    let margin = 96.0 * rt.theme.scale;
+    rt.desk.fences.iter().enumerate().any(|(i, f)| {
+        if f.appearance.hidden
+            || f.appearance.layout != FenceLayout::Sidebar
+            || f.appearance.hover_effect != HoverEffect::Scale
+        {
+            return false;
+        }
+        let h = rt.last_layout_h.get(i).copied().unwrap_or(f.bounds.h);
+        x >= f.bounds.x - margin
+            && x <= f.bounds.x + f.bounds.w + margin
+            && y >= f.bounds.y - margin
+            && y <= f.bounds.y + h + margin
+    })
 }
 
 /// 屏幕尺寸因子：以 1920×1080 为 1.0，按面积比开方，限制在 0.9..=1.35。
-/// 高分辨率屏幕字体/控件不会显得过小；拖到不同分辨率工作区后重新计算。
 fn resolution_scale(vw: u32, vh: u32) -> f32 {
     if vw == 0 || vh == 0 {
         return 1.0;
@@ -2387,8 +3649,6 @@ fn theme_scale_for(dpi: u32, vw: u32, vh: u32) -> f32 {
 }
 
 /// 把默认主题按 DPI/屏幕缩放系数放大（`scale = DPI/96 × 屏幕因子`）。
-/// 所有 DIP 度量必须一起缩放，只放文字不放行距/间距正是「行列重叠」的根因。
-/// `Theme::default()` 是未缩放基准；DPI 变化时用本函数重新应用，覆盖旧缩放。
 fn apply_theme_scale(theme: &mut Theme, scale: f32) {
     theme.scale = scale;
     theme.title.size *= scale;
@@ -2397,6 +3657,7 @@ fn apply_theme_scale(theme: &mut Theme, scale: f32) {
     theme.detail_size *= scale;
     theme.fence_border_width *= scale;
     theme.fence_corner_radius *= scale;
+    theme.blur_stddev *= scale;
     theme.list_row_gap *= scale;
     theme.list_label_gap *= scale;
 }
@@ -2405,6 +3666,27 @@ fn apply_theme_scale(theme: &mut Theme, scale: f32) {
 fn is_alt_down() -> bool {
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_MENU};
     unsafe { GetKeyState(VK_MENU.0 as i32) < 0 }
+}
+
+/// 清除拖动/缩放临时反馈（对齐辅助线、尺寸徽标、抬升态）。
+fn clear_drag_feedback(rt: &mut Runtime) {
+    rt.active_drag_fence = None;
+    rt.guides.clear();
+    rt.hud = None;
+}
+
+/// 清除栅栏内拖拽重排预览态（切换跨栅栏分类、拖出、取消或捕获丢失时调用）。
+fn clear_reorder_state(rt: &mut Runtime) {
+    rt.grid_reorder = None;
+    rt.sidebar_reorder = None;
+    rt.reorder_slot_order.clear();
+    rt.current_icon_positions.clear();
+}
+
+/// 清除栅栏内重排预览态与跨栅栏拖放悬停态。
+fn clear_reorder_and_drop_state(rt: &mut Runtime) {
+    clear_reorder_state(rt);
+    rt.drop_hover = None;
 }
 
 /// 拖动/缩放反馈：对齐参考线 + 尺寸徽标（松手时由 FenceDragEnd 清空）。
@@ -2526,71 +3808,419 @@ fn launch_fence_icon(rt: &mut Runtime, fence: usize, icon: usize) {
     }
 }
 
-/// 把栅栏内第 `icon` 个图标移出栅栏：新增项（非桌面枚举）直接删除，桌面图标移回未分组区。
+/// 显示底部撤销 toast，并启动 3s 自动消失定时器。
+fn show_toast(rt: &mut Runtime, text: impl Into<String>, action: ToastAction) {
+    rt.toast = Some(Toast {
+        text: text.into(),
+        action,
+        until: Instant::now() + std::time::Duration::from_secs(3),
+    });
+    unsafe {
+        (*rt.overlay_ptr).set_toast_timer(true);
+    }
+}
+
+/// 清除 toast 并停止自动消失定时器。
+fn clear_toast(rt: &mut Runtime) {
+    rt.toast = None;
+    unsafe {
+        (*rt.overlay_ptr).set_toast_timer(false);
+    }
+}
+
+/// 删除指定下标的栅栏（保护桌面收件箱，不误伤其他栅栏/收件箱的共享图标，不删磁盘文件）。
+pub(crate) fn delete_fence_at(rt: &mut Runtime, idx: usize) -> bool {
+    let Some(fence) = rt.desk.fences.get(idx) else {
+        return false;
+    };
+    if fence.kind == FenceKind::DesktopInbox {
+        show_toast(
+            rt,
+            "桌面收件箱为系统桌面镜像，不支持删除（可隐藏）",
+            ToastAction::Info,
+        );
+        return false;
+    }
+    if let Err(e) = crate::snapshot::snapshot_before(rt, "删除栅栏") {
+        tracing::warn!("删除栅栏前保存快照失败，取消操作: {e}");
+        show_toast(rt, "保存快照失败，已取消删除", ToastAction::Info);
+        return false;
+    }
+    let before = rt.desk.clone();
+    if let Some((fence_snapshot, index, items)) = capture_fence(rt, idx) {
+        record(
+            rt,
+            "删除栅栏",
+            UndoAction::RestoreFence {
+                fence: Box::new(fence_snapshot),
+                index,
+                items,
+            },
+        );
+    }
+    let removed_fence = rt.desk.fences.remove(idx);
+    rt.portal_unavailable.remove(&removed_fence.id);
+    // 仅清理已不被任何其他栅栏引用的孤立图标，绝不触碰收件箱/其他普通栅栏的副本。
+    prune_unreferenced_icons(rt, &removed_fence.icon_ids);
+    rt.selected.clear();
+    rt.hover = None;
+    rt.grid_peek = None;
+    rt.fold_anim = None;
+    rt.active_drag_fence = None;
+    rt.grid_reorder = None;
+    rt.sidebar_reorder = None;
+    rt.edit = None;
+    rt.last_hovered_fence = None;
+    rt.sync_layout_h_len();
+    rt.selected_fence = rt
+        .selected_fence
+        .saturating_sub(usize::from(idx <= rt.selected_fence))
+        .min(rt.desk.fences.len().saturating_sub(1));
+    if commit_or_rollback(rt, before, "删除栅栏") {
+        if removed_fence.kind == FenceKind::FolderPortal {
+            restart_watchers(rt);
+        }
+        let live_bmps: std::collections::HashSet<u64> = rt.bitmap_ids.values().copied().collect();
+        rt.compositor.retain_icons(&live_bmps);
+        show_toast(rt, "已删除栅栏（磁盘文件未受影响）", ToastAction::Undo);
+        true
+    } else {
+        rt.sync_layout_h_len();
+        false
+    }
+}
+
+/// 把普通栅栏内第 `icon` 个图标移除引用（仅从当前栅栏移除，绝不触碰收件箱/其他栅栏副本/磁盘文件）。
 fn remove_fence_icon(rt: &mut Runtime, fence: usize, icon: usize) {
-    if rt
-        .desk
-        .fences
-        .get(fence)
-        .map(|f| f.kind == FenceKind::DesktopInbox)
-        .unwrap_or(false)
-    {
-        tracing::info!("桌面收件箱为只读镜像，拒绝移出");
+    let Some((fence_id, read_only, id)) = rt.desk.fences.get(fence).and_then(|f| {
+        f.icon_ids
+            .get(icon)
+            .cloned()
+            .map(|id| (f.id, f.kind.is_read_only(), id))
+    }) else {
+        return;
+    };
+    if read_only {
+        tracing::info!("只读镜像栅栏（收件箱/文件夹门户）拒绝移出");
+        show_toast(rt, "只读镜像栅栏不可移出项目", ToastAction::Info);
         return;
     }
     let before = rt.desk.clone();
-    let id = rt
-        .desk
-        .fences
-        .get(fence)
-        .and_then(|f| f.icon_ids.get(icon))
-        .cloned();
-    if let Some(id) = id {
-        let action = UndoAction::RestoreItems {
-            items: capture_items(rt, std::slice::from_ref(&id)),
-        };
-        record(rt, "移出栅栏", action);
-        remove_fence_icon_by_id(rt, &id);
-    }
-    commit_or_rollback(rt, before, "移出栅栏");
-}
-
-/// 把收集项的链接路径加入所在栅栏的抑制列表，避免文件夹镜像同步又把它加回来。
-/// 文件本身保留在磁盘（删除只移除引用）。
-fn suppress_linked_references(rt: &mut Runtime, id: &str) {
-    let Some(path) = rt.desk.icons.get(id).and_then(|ic| ic.path.clone()) else {
-        return;
+    let action = UndoAction::RestoreItems {
+        items: crate::history::capture_items_in_fence(rt, fence, std::slice::from_ref(&id)),
     };
-    if !is_linked_path(rt, &path) {
-        return;
-    }
-    let key = path.to_ascii_lowercase();
-    for f in &mut rt.desk.fences {
-        if f.icon_ids.iter().any(|x| x == id) && !f.suppressed_paths.iter().any(|p| p == &key) {
-            f.suppressed_paths.push(key.clone());
+    record(rt, "移出栅栏", action);
+    match commands::remove_from_fence(&mut rt.desk, fence_id, std::slice::from_ref(&id)) {
+        Ok((removed, orphaned)) if !removed.is_empty() => {
+            prune_unreferenced_icons(rt, &orphaned);
+            rt.selected.clear();
+            if commit_or_rollback(rt, before, "移出栅栏") {
+                show_toast(rt, "已移出 1 项", ToastAction::Undo);
+            }
+        }
+        Ok(_) => {
+            rt.desk = before;
+        }
+        Err(e) => {
+            rt.desk = before;
+            tracing::warn!("移出栅栏失败: {e}");
         }
     }
 }
 
-/// 按 id 移出栅栏：收集项只移除引用（链接目录项记抑制，文件保留）；
-/// 桌面图标移回未分组区。任何路径都不删除磁盘文件（AGENTS §4 / 需求 §2.5）。
-fn remove_fence_icon_by_id(rt: &mut Runtime, id: &String) {
-    let collected = rt
-        .desk
-        .icons
-        .get(id)
-        .map(|i| i.is_collected())
-        .unwrap_or(false);
-    // 链接目录中的项（无论桌面枚举还是收集项）移出栅栏都要抑制，否则 4s 同步会加回来。
-    suppress_linked_references(rt, id);
-    if collected {
-        remove_icon_entirely(rt, id);
-    } else {
-        rt.desk.move_icon(id, None);
+/// 选中集合的 id 快照（先收集后操作，避免移除过程中下标/栅栏顺序变化）。
+/// Ctrl+A：全选「当前栅栏」的图标（优先光标所在栅栏）。
+fn select_all_in_fence(rt: &mut Runtime) {
+    let fence = rt.hover.map(|(f, _)| f).unwrap_or_else(|| {
+        rt.selected_fence
+            .min(rt.desk.fences.len().saturating_sub(1))
+    });
+    if rt.desk.fences.get(fence).is_some() {
+        rt.selected = rt
+            .desk
+            .visible_icon_indices(fence)
+            .into_iter()
+            .map(|i| (fence, i))
+            .collect();
     }
 }
 
-/// 选中集合的 id 快照（先收集后操作，避免移除过程中下标/栅栏顺序变化）。
+pub(crate) fn hotkey_id_for(action: sylva_core::config::HotkeyAction) -> i32 {
+    use sylva_core::config::HotkeyAction as A;
+    match action {
+        A::Console => sylva_render::CONSOLE_HOTKEY_ID,
+        A::QuickHide => sylva_render::QUICK_HIDE_HOTKEY_ID,
+        A::Search => sylva_render::SEARCH_HOTKEY_ID,
+        A::Quit => sylva_render::QUIT_HOTKEY_ID,
+    }
+}
+
+/// 重启目录变动监听：同时监听用户桌面、公共桌面以及全部 `FolderPortal` 链接目录（去重，上限 60）。
+pub(crate) fn restart_watchers(rt: &mut Runtime) {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if dirs.len() >= 60 {
+            return;
+        }
+        let lower = p.to_string_lossy().to_ascii_lowercase();
+        if !dirs
+            .iter()
+            .any(|d| d.to_string_lossy().to_ascii_lowercase() == lower)
+        {
+            dirs.push(p);
+        }
+    };
+    if let Some(d) = shell_desktop_path() {
+        push_unique(PathBuf::from(d));
+    }
+    if let Some(d) = shell_public_desktop_path() {
+        push_unique(PathBuf::from(d));
+    }
+    for f in &rt.desk.fences {
+        if f.kind == FenceKind::FolderPortal
+            && let Some(sp) = &f.storage_path
+        {
+            push_unique(PathBuf::from(sp));
+        }
+    }
+    rt.desktop_watcher = DesktopWatcher::start(dirs, rt.hwnd, WM_SYLVA_DESKTOP_CHANGED);
+}
+
+/// 枚举当前所有物理显示器的屏幕几何 `(left, top, width, height)`。
+fn enumerate_all_monitors() -> Vec<(i32, i32, i32, i32)> {
+    use windows::Win32::Foundation::{LPARAM, RECT};
+    use windows::Win32::Graphics::Gdi::{
+        EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
+    };
+
+    unsafe extern "system" fn cb(hmon: HMONITOR, _hdc: HDC, _rc: *mut RECT, data: LPARAM) -> BOOL {
+        let out = unsafe { &mut *(data.0 as *mut Vec<(i32, i32, i32, i32)>) };
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetMonitorInfoW(hmon, &mut mi) }.as_bool() {
+            let r = mi.rcMonitor;
+            out.push((r.left, r.top, r.right - r.left, r.bottom - r.top));
+        }
+        BOOL(1)
+    }
+
+    let mut list: Vec<(i32, i32, i32, i32)> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(cb),
+            LPARAM(&mut list as *mut Vec<(i32, i32, i32, i32)> as isize),
+        );
+    }
+    list
+}
+
+/// 当前显示器拓扑签名（优先枚举全部物理显示器几何，精确区分单屏/双屏/三屏及排列方向）。
+fn current_topology_signature(rt: &Runtime) -> String {
+    let monitors = enumerate_all_monitors();
+    if !monitors.is_empty() {
+        return sylva_core::model::monitor_topology_signature(&monitors);
+    }
+    let (pw, ph) = primary_screen_size();
+    let mut fallback = vec![(0, 0, pw as i32, ph as i32)];
+    let virt = (
+        rt.origin.0 as i32,
+        rt.origin.1 as i32,
+        rt.vw as i32,
+        rt.vh as i32,
+    );
+    if virt != fallback[0] {
+        fallback.push(virt);
+    }
+    sylva_core::model::monitor_topology_signature(&fallback)
+}
+
+/// 按 `desk.settings.hotkeys` 动态重绑 4 个全局热键，并记录冲突项供控制中心红字提示。
+fn apply_hotkeys(rt: &mut Runtime) {
+    let mut bindings = Vec::with_capacity(4);
+    for action in sylva_core::config::HotkeyAction::ALL {
+        let spec = rt.desk.settings.hotkeys.spec(action);
+        if let Some((mods, vk)) = sylva_core::config::parse_hotkey(spec)
+            .or_else(|| sylva_core::config::parse_hotkey(action.default_spec()))
+        {
+            bindings.push((hotkey_id_for(action), mods, vk));
+        }
+    }
+    let failed = unsafe { (*rt.overlay_ptr).rebind_hotkeys(&bindings) };
+    rt.hotkey_conflicts = failed.into_iter().collect();
+    if !rt.hotkey_conflicts.is_empty() {
+        tracing::warn!(conflicts = ?rt.hotkey_conflicts, "部分全局热键注册失败（可能被其他程序占用）");
+    }
+}
+
+fn open_search_bar(rt: &mut Runtime) {
+    if rt.quick_hide {
+        toggle_quick_hide(rt);
+    }
+    rt.search_query = Some(String::new());
+    rt.search_comp.clear();
+    rt.search_selected = 0;
+    rt.search_hover = None;
+    focus_overlay(rt);
+}
+
+fn close_search_bar(rt: &mut Runtime) {
+    rt.search_query = None;
+    rt.search_comp.clear();
+    rt.search_selected = 0;
+    rt.search_hover = None;
+}
+
+fn launch_selected_search_match(rt: &mut Runtime) {
+    let query = format!(
+        "{}{}",
+        rt.search_query.as_deref().unwrap_or_default(),
+        rt.search_comp
+    );
+    let matches = crate::scene::collect_search_matches(rt, &query);
+    if matches.is_empty() {
+        return;
+    }
+    let idx = rt.search_selected.min(matches.len().min(8) - 1);
+    let (fi, orig_i) = matches[idx];
+    launch_fence_icon(rt, fi, orig_i);
+}
+
+/// Ctrl+V：将剪贴板中的文件路径粘贴到当前悬停或选中的可写栅栏。
+fn paste_into_active_fence(rt: &mut Runtime) {
+    let fence = rt
+        .hover
+        .map(|(f, _)| f)
+        .or(rt.last_hovered_fence)
+        .or_else(|| rt.selected.first().map(|(f, _)| *f))
+        .unwrap_or_else(|| {
+            rt.selected_fence
+                .min(rt.desk.fences.len().saturating_sub(1))
+        });
+    let Some(f) = rt.desk.fences.get(fence) else {
+        return;
+    };
+    if f.kind.is_read_only() {
+        show_toast(rt, "只读镜像栅栏不允许粘贴文件", ToastAction::Info);
+        return;
+    }
+    let paths = clipboard_file_paths();
+    if paths.is_empty() {
+        return;
+    }
+    let before = rt.desk.clone();
+    let outcome = add_paths_to_fence(rt, fence, &paths);
+    if persist::commit_or_rollback(rt, before, "粘贴到栅栏") {
+        let msg = if outcome.rejected.is_empty() {
+            format!("已粘贴 {} 项", outcome.accepted.len())
+        } else if outcome.accepted.is_empty() {
+            format!("粘贴失败：{} 项", outcome.rejected.len())
+        } else {
+            format!(
+                "已粘贴 {} 项 · {} 项失败",
+                outcome.accepted.len(),
+                outcome.rejected.len()
+            )
+        };
+        show_toast(rt, msg, ToastAction::Info);
+    }
+}
+
+/// 方向键导航当前栅栏的可见图标（支持网格多列上下跳行、列表单列、Shift 连续扩选）。
+fn navigate_selection(rt: &mut Runtime, vk: u32, shift: bool) {
+    let fence = rt
+        .selected
+        .last()
+        .map(|&(f, _)| f)
+        .or_else(|| rt.hover.map(|(f, _)| f))
+        .or(rt.last_hovered_fence)
+        .unwrap_or_else(|| {
+            rt.selected_fence
+                .min(rt.desk.fences.len().saturating_sub(1))
+        });
+    let Some(f) = rt.desk.fences.get(fence) else {
+        return;
+    };
+    let vis = rt.desk.visible_icon_indices(fence);
+    if vis.is_empty() {
+        return;
+    }
+    let cols = match f.appearance.layout {
+        FenceLayout::List => 1usize,
+        FenceLayout::Sidebar => match f.appearance.sidebar_pos {
+            SidebarPosition::Top => vis.len().max(1),
+            SidebarPosition::Left | SidebarPosition::Right => 1,
+        },
+        FenceLayout::Grid => {
+            if f.appearance.grid_cols > 0 {
+                f.appearance.grid_cols as usize
+            } else {
+                let s = rt.theme.scale;
+                let cell_w = f.appearance.cell.cell_w() * s;
+                let pad = f.appearance.padding * s;
+                let inner_w = (f.bounds.w - 2.0 * pad).max(cell_w);
+                (inner_w / cell_w).floor().max(1.0) as usize
+            }
+        }
+    };
+    let cur_pos = rt.selected.last().and_then(|&(sf, si)| {
+        if sf == fence {
+            vis.iter().position(|&idx| idx == si)
+        } else {
+            None
+        }
+    });
+    let next_pos = match cur_pos {
+        None => 0,
+        Some(p) => {
+            let max_p = vis.len() - 1;
+            if vk == VK_LEFT.0 as u32 {
+                p.saturating_sub(1)
+            } else if vk == VK_RIGHT.0 as u32 {
+                (p + 1).min(max_p)
+            } else if vk == VK_UP.0 as u32 {
+                p.saturating_sub(cols)
+            } else {
+                (p + cols).min(max_p)
+            }
+        }
+    };
+    let target = (fence, vis[next_pos]);
+    if shift {
+        let anchor_pos = rt
+            .select_anchor
+            .and_then(|(af, ai)| {
+                if af == fence {
+                    vis.iter().position(|&idx| idx == ai)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(cur_pos.unwrap_or(next_pos));
+        let (lo, hi) = if anchor_pos <= next_pos {
+            (anchor_pos, next_pos)
+        } else {
+            (next_pos, anchor_pos)
+        };
+        rt.selected = vis[lo..=hi].iter().map(|&idx| (fence, idx)).collect();
+        rt.select_anchor.get_or_insert((fence, vis[anchor_pos]));
+    } else {
+        rt.selected = vec![target];
+        rt.select_anchor = Some(target);
+    }
+}
+
+/// F2：重命名第一个选中项（没有选中时用悬停项）。
+fn rename_first_selected(rt: &mut Runtime) {
+    let target = rt.selected.first().copied().or(rt.hover);
+    if let Some((fence, icon)) = target {
+        start_inplace_rename(rt, EditTarget::Item { fence, icon });
+    }
+}
+
 fn selected_ids(rt: &Runtime) -> Vec<String> {
     rt.selected
         .iter()
@@ -2604,13 +4234,13 @@ fn selected_ids(rt: &Runtime) -> Vec<String> {
         .collect()
 }
 
-/// 选中集合是否包含只读镜像栅栏（桌面收件箱）的项。
+/// 选中集合是否包含只读镜像栅栏（收件箱 / 文件夹门户）的项。
 fn selection_has_read_only(rt: &Runtime) -> bool {
     rt.selected.iter().any(|&(f, _)| {
         rt.desk
             .fences
             .get(f)
-            .map(|fence| fence.kind == FenceKind::DesktopInbox)
+            .map(|fence| fence.kind.is_read_only())
             .unwrap_or(false)
     })
 }
@@ -2640,68 +4270,79 @@ fn copy_selected(rt: &mut Runtime) {
     set_clipboard_paths(&paths);
 }
 
-/// 移出栅栏：选中项全部移出（内部库项删除引用，桌面图标移回未分组区）。
-fn remove_selected(rt: &mut Runtime) {
+/// 移出/删除选中项通用实现：仅从选中项所属的普通栅栏移除引用，绝不删除磁盘文件、
+/// 绝不触碰桌面收件箱或文件夹门户的并存副本（AGENTS §4 / 需求 §2.5）。
+fn remove_selected_with_label(rt: &mut Runtime, snap_reason: &str, toast_verb: &str) {
     if selection_has_read_only(rt) {
-        tracing::info!("桌面收件箱为只读镜像，拒绝移出");
+        tracing::info!("只读镜像栅栏（收件箱/文件夹门户）拒绝移出或删除引用");
+        show_toast(rt, "只读镜像栅栏不可移出项目", ToastAction::Info);
+        return;
+    }
+    // 按栅栏分组收集 (fence_idx, fence_id, Vec<icon_id>)
+    let mut per_fence: Vec<(usize, u64, Vec<String>)> = Vec::new();
+    let mut total = 0usize;
+    for &(f_idx, i_idx) in &rt.selected {
+        let Some(f) = rt.desk.fences.get(f_idx) else {
+            continue;
+        };
+        if f.kind.is_read_only() {
+            continue;
+        }
+        let Some(id) = f.icon_ids.get(i_idx).cloned() else {
+            continue;
+        };
+        if let Some(entry) = per_fence.iter_mut().find(|(idx, _, _)| *idx == f_idx) {
+            if !entry.2.contains(&id) {
+                entry.2.push(id);
+                total += 1;
+            }
+        } else {
+            per_fence.push((f_idx, f.id, vec![id]));
+            total += 1;
+        }
+    }
+    if total == 0 {
+        return;
+    }
+    if total > 1
+        && let Err(e) = crate::snapshot::snapshot_before(rt, snap_reason)
+    {
+        tracing::warn!("批量操作前保存快照失败，取消操作: {e}");
         return;
     }
     let before = rt.desk.clone();
-    let ids = selected_ids(rt);
-    if ids.len() > 1
-        && let Err(e) = crate::snapshot::snapshot_before(rt, "批量移出栅栏")
-    {
-        tracing::warn!("批量移出前保存快照失败，取消操作: {e}");
-        return;
+    let mut restored_items = Vec::new();
+    for (f_idx, _, ids) in &per_fence {
+        restored_items.extend(crate::history::capture_items_in_fence(rt, *f_idx, ids));
     }
-    if !ids.is_empty() {
-        let action = UndoAction::RestoreItems {
-            items: capture_items(rt, &ids),
-        };
-        record(rt, format!("移出 {} 项", ids.len()), action);
+    record(
+        rt,
+        format!("{toast_verb} {total} 项"),
+        UndoAction::RestoreItems {
+            items: restored_items,
+        },
+    );
+    let mut all_orphaned = Vec::new();
+    for (_, fid, ids) in &per_fence {
+        if let Ok((_, orphaned)) = commands::remove_from_fence(&mut rt.desk, *fid, ids) {
+            all_orphaned.extend(orphaned);
+        }
     }
-    for id in &ids {
-        remove_fence_icon_by_id(rt, id);
+    prune_unreferenced_icons(rt, &all_orphaned);
+    rt.selected.clear();
+    if commit_or_rollback(rt, before, snap_reason) {
+        show_toast(rt, format!("已{toast_verb} {total} 项"), ToastAction::Undo);
     }
-    commit_or_rollback(rt, before, "批量移出栅栏");
+}
+
+/// 移出栅栏：选中项全部移出（仅移除引用，磁盘文件不变）。
+fn remove_selected(rt: &mut Runtime) {
+    remove_selected_with_label(rt, "批量移出栅栏", "移出");
 }
 
 /// 删除选中项：只移除引用，绝不删除磁盘文件（AGENTS §4 / 需求 §2.5）。
-/// 链接目录项记入抑制列表，防止 4 秒文件夹同步重新加入；桌面图标移回未分组区。
 fn delete_selected(rt: &mut Runtime) {
-    if selection_has_read_only(rt) {
-        tracing::info!("桌面收件箱为只读镜像，拒绝删除引用");
-        return;
-    }
-    let before = rt.desk.clone();
-    let ids = selected_ids(rt);
-    if ids.len() > 1
-        && let Err(e) = crate::snapshot::snapshot_before(rt, "批量删除")
-    {
-        tracing::warn!("批量删除前保存快照失败，取消操作: {e}");
-        return;
-    }
-    if !ids.is_empty() {
-        let action = UndoAction::RestoreItems {
-            items: capture_items(rt, &ids),
-        };
-        record(rt, format!("删除 {} 项", ids.len()), action);
-    }
-    for id in &ids {
-        let collected = rt
-            .desk
-            .icons
-            .get(id)
-            .map(|ic| ic.is_collected())
-            .unwrap_or(false);
-        suppress_linked_references(rt, id);
-        if collected {
-            remove_icon_entirely(rt, id);
-        } else {
-            rt.desk.move_icon(id, None);
-        }
-    }
-    commit_or_rollback(rt, before, "删除选中项");
+    remove_selected_with_label(rt, "批量删除", "移除引用");
 }
 
 /// 让控制中心左侧栅栏列表滚到能看见第 `idx` 行（选中联动时用）。
@@ -2751,7 +4392,12 @@ fn handle_desktop_menu(rt: &mut Runtime) {
             start_panel_tween(rt, 1.0);
         }
         shell_menu::DesktopMenuResult::ToggleDesktop => toggle_desktop(rt),
-        shell_menu::DesktopMenuResult::Invoked | shell_menu::DesktopMenuResult::Canceled => {}
+        shell_menu::DesktopMenuResult::Invoked => {
+            // 执行系统「新建 / 粘贴 / 刷新」等桌面动词后立即触发一次后台同步，
+            // 让新建的文件夹或文件第一时间出现在桌面收件箱中。
+            spawn_background_sync(rt);
+        }
+        shell_menu::DesktopMenuResult::Canceled => {}
         shell_menu::DesktopMenuResult::Failed => {
             // 极少数环境拿不到桌面 IContextMenu：退回 Sylva 简化菜单。
             tracing::warn!("桌面 Shell 菜单创建失败，退回简化菜单");
@@ -2975,21 +4621,22 @@ fn create_blank_fence(rt: &mut Runtime) {
     commit_or_rollback(rt, before, "新增空白栅栏");
 }
 
-/// Quick hide：隐藏全部栅栏/控制台视觉（区域置空）并显示真实桌面图标；再按恢复。
+/// Quick hide（双击桌面空白 / Ctrl+Alt+H / 托盘）：仅隐藏或恢复全部栅栏视觉（不切换到原始桌面，
+/// 不恢复真实桌面图标，保留纯净壁纸）；若需恢复系统原生图标请使用「切换到原始桌面」。
 fn toggle_quick_hide(rt: &mut Runtime) {
     rt.quick_hide = !rt.quick_hide;
     unsafe {
         (*rt.overlay_ptr).set_desktop_menu_enabled(true);
     }
     if rt.quick_hide {
-        rt.hierarchy.restore_icons();
         rt.drop_hover = None;
-        tracing::info!("Quick hide 开启：栅栏已隐藏，桌面可正常操作");
+        close_search_bar(rt);
+        tracing::info!("Quick hide 开启：已隐藏全部栅栏");
     } else {
         if !rt.desk.desktop_mode {
             rt.hierarchy.hide_icons();
         }
-        tracing::info!("Quick hide 关闭：栅栏已恢复");
+        tracing::info!("Quick hide 关闭：已恢复显示全部栅栏");
     }
 }
 
@@ -3003,6 +4650,9 @@ fn toggle_desktop(rt: &mut Runtime) {
     rt.desk.desktop_mode = !rt.desk.desktop_mode;
     unsafe {
         (*rt.overlay_ptr).set_desktop_menu_enabled(true);
+        (*rt.overlay_ptr).set_double_click_hide_enabled(
+            !rt.desk.desktop_mode && rt.desk.settings.double_click_hide,
+        );
     }
     if rt.desk.desktop_mode {
         rt.hierarchy.restore_icons();

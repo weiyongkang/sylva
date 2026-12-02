@@ -29,7 +29,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::core::{BOOL, HRESULT, PCWSTR, Ref, Result, implement};
 
-use sylva_core::drag::DropEffect;
+use sylva_core::drag::{DropEffect, DropOutcome, DropRejectReason, DropRejection};
 use sylva_core::model::Rect;
 
 /// `CF_HDROP` 的标准剪贴板格式号。
@@ -49,8 +49,7 @@ pub enum DropEvent {
     Leave,
     Drop {
         fence: Option<usize>,
-        paths: Vec<String>,
-        effect: DropEffect,
+        outcome: DropOutcome,
     },
 }
 
@@ -104,6 +103,17 @@ impl DropTarget {
     }
 }
 
+/// 根据源允许的 OLE 效果掩码选取虚拟栅栏的合法效果：优先 LINK，否则 COPY，绝不返回 MOVE。
+fn preferred_reference_effect(allowed: DROPEFFECT) -> DropEffect {
+    if allowed.0 & DROPEFFECT_LINK.0 != 0 {
+        DropEffect::Link
+    } else if allowed.0 & DROPEFFECT_COPY.0 != 0 {
+        DropEffect::Copy
+    } else {
+        DropEffect::Link
+    }
+}
+
 impl IDropTarget_Impl for DropTarget_Impl {
     fn DragEnter(
         &self,
@@ -112,6 +122,7 @@ impl IDropTarget_Impl for DropTarget_Impl {
         pt: &POINTL,
         pdweffect: *mut DROPEFFECT,
     ) -> Result<()> {
+        let allowed = unsafe { *pdweffect };
         let has_files = pdataobj.as_ref().map(data_has_hdrop).unwrap_or(false);
         let mut state = self.state.borrow_mut();
         state.accepting = has_files;
@@ -120,6 +131,7 @@ impl IDropTarget_Impl for DropTarget_Impl {
         } else {
             None
         };
+        let suggested = preferred_reference_effect(allowed);
         let effect = if has_files {
             state
                 .callback
@@ -127,7 +139,7 @@ impl IDropTarget_Impl for DropTarget_Impl {
                 .map(|callback| {
                     callback(DropEvent::Enter {
                         fence,
-                        effect: DropEffect::Link,
+                        effect: suggested,
                     })
                 })
                 .unwrap_or(DropEffect::None)
@@ -148,6 +160,7 @@ impl IDropTarget_Impl for DropTarget_Impl {
         pt: &POINTL,
         pdweffect: *mut DROPEFFECT,
     ) -> Result<()> {
+        let allowed = unsafe { *pdweffect };
         let mut state = self.state.borrow_mut();
         let has_files = state.accepting;
         let fence = if has_files {
@@ -155,6 +168,7 @@ impl IDropTarget_Impl for DropTarget_Impl {
         } else {
             None
         };
+        let suggested = preferred_reference_effect(allowed);
         let effect = if has_files {
             state
                 .callback
@@ -162,7 +176,7 @@ impl IDropTarget_Impl for DropTarget_Impl {
                 .map(|callback| {
                     callback(DropEvent::Over {
                         fence,
-                        effect: DropEffect::Link,
+                        effect: suggested,
                     })
                 })
                 .unwrap_or(DropEffect::None)
@@ -201,30 +215,23 @@ impl IDropTarget_Impl for DropTarget_Impl {
         } else {
             None
         };
-        let paths = if has_files {
-            pdataobj
-                .as_ref()
-                .map(extract_paths)
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|p| !is_protected_path(p))
-                .collect::<Vec<_>>()
+        let outcome = if has_files {
+            validate_drop_paths(pdataobj.as_ref().map(extract_paths).unwrap_or_default())
         } else {
-            Vec::new()
+            DropOutcome::default()
         };
-        let effect = if has_files && !paths.is_empty() {
+        // 即使全部路径被拒绝，也必须把 DropEvent::Drop 回调给 App，
+        // 以便清除悬停高亮并弹出结构化拒绝摘要 toast（需求 §4.2）。
+        let effect = if has_files {
             state
                 .callback
                 .as_mut()
-                .map(|callback| {
-                    callback(DropEvent::Drop {
-                        fence,
-                        paths,
-                        effect: DropEffect::Link,
-                    })
-                })
+                .map(|callback| callback(DropEvent::Drop { fence, outcome }))
                 .unwrap_or(DropEffect::None)
         } else {
+            if let Some(callback) = state.callback.as_mut() {
+                callback(DropEvent::Leave);
+            }
             DropEffect::None
         };
         let effect = DropTarget::normalize_effect(effect);
@@ -277,8 +284,20 @@ fn start_drag_with_effect(hwnd: HWND, paths: &[String], allowed: DROPEFFECT) -> 
     Ok(from_ole(effect))
 }
 
+struct PidlGuard(Vec<*const ITEMIDLIST>);
+
+impl Drop for PidlGuard {
+    fn drop(&mut self) {
+        for pidl in self.0.drain(..) {
+            unsafe {
+                windows::Win32::System::Com::CoTaskMemFree(Some(pidl as *const core::ffi::c_void));
+            }
+        }
+    }
+}
+
 fn data_object_for_paths(paths: &[String]) -> Result<IDataObject> {
-    let mut pidls: Vec<*const ITEMIDLIST> = Vec::with_capacity(paths.len());
+    let mut pidls = PidlGuard(Vec::with_capacity(paths.len()));
     for path in paths {
         let name = wide(path);
         let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
@@ -288,20 +307,15 @@ fn data_object_for_paths(paths: &[String]) -> Result<IDataObject> {
         if pidl.is_null() {
             continue;
         }
-        pidls.push(pidl);
+        pidls.0.push(pidl);
     }
-    if pidls.is_empty() {
+    if pidls.0.is_empty() {
         return Err(windows::core::Error::from_hresult(HRESULT(
             0x8000_4005_u32 as i32,
         )));
     }
-    let array = unsafe { SHCreateShellItemArrayFromIDLists(&pidls)? };
+    let array = unsafe { SHCreateShellItemArrayFromIDLists(&pidls.0)? };
     let data: IDataObject = unsafe { array.BindToHandler(None, &BHID_DataObject)? };
-    for pidl in pidls {
-        unsafe {
-            windows::Win32::System::Com::CoTaskMemFree(Some(pidl as *const core::ffi::c_void));
-        }
-    }
     Ok(data)
 }
 
@@ -393,11 +407,40 @@ fn from_ole(effect: DROPEFFECT) -> DropEffect {
 }
 
 /// 系统保护路径 / 驱动器根：拒绝作为拖入/拖出目标，避免误操作。
+/// Drop 预校验：空路径 / 超长 / 系统保护路径 / 不存在。
+/// 权限与 Shell 项能否生成由 app 层落库时再校验并合并结果。
+fn validate_drop_paths(paths: Vec<String>) -> DropOutcome {
+    let mut out = DropOutcome {
+        effect: DropEffect::Link,
+        ..Default::default()
+    };
+    for path in paths {
+        let reason = if path.trim().is_empty() {
+            Some(DropRejectReason::EmptyPath)
+        } else if path.encode_utf16().count() > 32767 {
+            Some(DropRejectReason::TooLong)
+        } else if is_protected_path(&path) {
+            Some(DropRejectReason::ProtectedPath)
+        } else if !Path::new(&path).exists() {
+            Some(DropRejectReason::NotFound)
+        } else {
+            None
+        };
+        match reason {
+            Some(reason) => out.rejected.push(DropRejection { path, reason }),
+            None => out.accepted.push(path),
+        }
+    }
+    out
+}
+
 fn is_protected_path(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    if lower.len() > 32767 {
+    if path.len() > 32767 {
         return true;
     }
+    let normalized = path.replace('/', "\\");
+    let stripped = normalized.strip_prefix(r"\\?\").unwrap_or(&normalized);
+    let lower = stripped.to_ascii_lowercase();
     let p = Path::new(&lower);
     if p.parent().is_none() {
         return true;
@@ -405,16 +448,16 @@ fn is_protected_path(path: &str) -> bool {
     let mut roots = vec![
         std::env::var("SystemRoot")
             .ok()
-            .map(|v| v.to_ascii_lowercase()),
+            .map(|v| v.replace('/', "\\").to_ascii_lowercase()),
         std::env::var("ProgramFiles")
             .ok()
-            .map(|v| v.to_ascii_lowercase()),
+            .map(|v| v.replace('/', "\\").to_ascii_lowercase()),
         std::env::var("ProgramFiles(x86)")
             .ok()
-            .map(|v| v.to_ascii_lowercase()),
+            .map(|v| v.replace('/', "\\").to_ascii_lowercase()),
         std::env::var("ProgramData")
             .ok()
-            .map(|v| v.to_ascii_lowercase()),
+            .map(|v| v.replace('/', "\\").to_ascii_lowercase()),
     ]
     .into_iter()
     .flatten()
@@ -424,7 +467,7 @@ fn is_protected_path(path: &str) -> bool {
         lower == *root
             || lower
                 .strip_prefix(root)
-                .map(|rest| rest.starts_with('\\') || rest.starts_with('/'))
+                .map(|rest| rest.starts_with('\\'))
                 .unwrap_or(false)
     })
 }
@@ -436,6 +479,41 @@ fn wide(s: &str) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drop_validation_reports_reasons() {
+        let temp = std::env::temp_dir().join(format!("sylva-drop-{}.txt", std::process::id()));
+        std::fs::write(&temp, b"x").unwrap();
+        let valid = temp.to_string_lossy().into_owned();
+        let missing = temp
+            .with_extension("missing")
+            .to_string_lossy()
+            .into_owned();
+        let out = validate_drop_paths(vec![
+            String::new(),
+            r"C:\".to_string(),
+            valid.clone(),
+            missing,
+        ]);
+        assert!(out.accepted.contains(&valid));
+        assert_eq!(out.rejected.len(), 3);
+        assert!(
+            out.rejected
+                .iter()
+                .any(|r| r.reason == DropRejectReason::EmptyPath)
+        );
+        assert!(
+            out.rejected
+                .iter()
+                .any(|r| r.reason == DropRejectReason::ProtectedPath)
+        );
+        assert!(
+            out.rejected
+                .iter()
+                .any(|r| r.reason == DropRejectReason::NotFound)
+        );
+        let _ = std::fs::remove_file(temp);
+    }
 
     #[test]
     fn protected_paths_are_rejected() {

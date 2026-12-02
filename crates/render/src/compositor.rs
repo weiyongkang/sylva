@@ -50,7 +50,7 @@ use crate::device::RenderDevice;
 use crate::draw::{IconStore, TextFormats, draw_scene};
 use crate::effects::GaussianBlurEffect;
 use crate::overlay::RectF;
-use crate::scene::{Scene, SceneFence};
+use crate::scene::Scene;
 use crate::surface::CompositionSurface;
 use crate::theme::Theme;
 
@@ -185,9 +185,10 @@ impl Compositor {
         tracing::trace!("present: begin_frame 成功");
         {
             let target = frame.target();
-            // 平移变换：把虚拟屏幕坐标映射进以 `surface_rect` 原点为 (0,0) 的表面。
-            // content 视觉已偏移到内容原点，二者抵消后虚拟坐标直接对应窗口坐标。
-            let t = Matrix3x2::translation(-self.surface_rect.x, -self.surface_rect.y);
+            let (ox, oy) = frame.offset();
+            // 平移变换：把虚拟屏幕坐标映射进以 `surface_rect` 原点为 (0,0) 的表面，
+            // 并叠加 DComp 图集返回的 `updateOffset`（小表面时非零）。
+            let t = Matrix3x2::translation(ox - self.surface_rect.x, oy - self.surface_rect.y);
             unsafe { target.SetTransform(&t) };
             for (id, data) in uploads {
                 self.icons.insert_at(target, *id, data)?;
@@ -211,46 +212,68 @@ impl Compositor {
         Ok(())
     }
 
-    /// 主题（DPI/屏幕尺寸）变化后重算文本格式。
-    ///
-    /// 文本格式按字号创建、跨帧缓存；DPI 变化若只改 App 侧 `theme`，绘制仍用旧
-    /// 格式 → 字号/行高与布局脱节。这里让合成器与 App 用同一份主题。
+    /// 判断呈现错误是否属于 GPU 设备丢失（TDR / 驱动更新 / 休眠 / RDP 重连）。
+    pub fn is_device_lost(err: &windows::core::Error) -> bool {
+        let code = err.code().0 as u32;
+        matches!(
+            code,
+            0x887A_0005 // DXGI_ERROR_DEVICE_REMOVED
+            | 0x887A_0007 // DXGI_ERROR_DEVICE_RESET
+            | 0x8899_000C // D2DERR_RECREATE_TARGET
+        )
+    }
+
+    /// 保留仍被引用的 GPU 图标位图，回收孤立纹理（防止长期运行 VRAM 泄漏）。
+    pub fn retain_icons(&mut self, keep: &std::collections::HashSet<u64>) {
+        self.icons.retain(keep);
+    }
+
+    /// 主题（DPI/屏幕尺寸/深浅色）变化后重算文本格式并按需重置模糊刷。
     pub fn set_theme(&mut self, theme: &Theme) -> Result<()> {
         let formats = TextFormats::new(&self.device.dwrite, theme)?;
+        if (self.theme.blur_stddev - theme.blur_stddev).abs() > 0.25 {
+            self.blur_brush = None;
+        }
         self.theme = theme.clone();
         self.formats = formats;
         Ok(())
     }
 
-    /// 确保表面覆盖 `bbox`（外加 `SURFACE_PAD` 余量）。
-    ///
-    /// - 内容超出当前表面 → 立即重建（放大），避免内容被裁；
-    /// - 内容远小于表面（`SHRINK_FACTOR` 倍以上）→ 重建缩小，把内存还回去；
-    /// - 其余情况沿用现有表面（迟滞：拖动/悬停时表面稳定不抖动）。
-    ///
-    /// 重建时图标位图无需重新上传——它们是设备级资源，跨表面仍有效。
-    ///
-    /// `keep_large`：禁止收缩（侧边栏 Dock 存在时）。Dock 的工具提示随光标频繁
-    /// 增删，若允许收缩，表面会在「Dock 小」与「Dock+工具提示大」间反复重建，
-    /// 重建瞬间新表面未就绪闪一帧 → 只有侧边栏时肉眼可见的快速闪烁。禁止收缩后
-    /// 表面只增不减，工具提示增删不再触发表面重建（见 `present` 的调用说明）。
     fn ensure_covering(&mut self, bbox: RectF, keep_large: bool) {
+        /// 单边物理像素上限（AGENTS §6：禁止透明重绘缓冲无上限线性膨胀）。
+        const MAX_SURFACE_DIM: u32 = 8192;
+        let want_x = (bbox.x - SURFACE_PAD).floor();
+        let want_y = (bbox.y - SURFACE_PAD).floor();
+        let sw = ((bbox.x + bbox.w + SURFACE_PAD) - want_x)
+            .max(1.0)
+            .ceil()
+            .min(MAX_SURFACE_DIM as f32) as u32;
+        let sh = ((bbox.y + bbox.h + SURFACE_PAD) - want_y)
+            .max(1.0)
+            .ceil()
+            .min(MAX_SURFACE_DIM as f32) as u32;
         let want = RectF {
-            x: bbox.x - SURFACE_PAD,
-            y: bbox.y - SURFACE_PAD,
-            w: bbox.w + 2.0 * SURFACE_PAD,
-            h: bbox.h + 2.0 * SURFACE_PAD,
+            x: want_x,
+            y: want_y,
+            w: sw as f32,
+            h: sh as f32,
         };
         let cur = self.surface_rect;
         let covers = cur.x <= want.x
             && cur.y <= want.y
             && cur.x + cur.w >= want.x + want.w
             && cur.y + cur.h >= want.y + want.h;
-        let oversized = !keep_large && (cur.w * cur.h) > SHRINK_FACTOR * (want.w * want.h);
+        // 有 Dock 时仍允许面积超过 4× 的大幅收缩（例如关闭控制中心后归还显存），
+        // 只屏蔽小幅 tooltip 波动导致的频繁重建。
+        let shrink_ratio = if keep_large {
+            SHRINK_FACTOR.max(4.0)
+        } else {
+            SHRINK_FACTOR
+        };
+        let oversized = (cur.w * cur.h) > shrink_ratio * (want.w * want.h);
         if covers && !oversized {
             return;
         }
-        let (sw, sh) = (want.w.max(1.0).ceil() as u32, want.h.max(1.0).ceil() as u32);
         let surface = match CompositionSurface::new(&self.device.gfx_device, sw, sh) {
             Ok(s) => s,
             Err(e) => {
@@ -281,8 +304,6 @@ impl Compositor {
             X: sw as f32,
             Y: sh as f32,
         });
-        // 表面原点（虚拟屏幕坐标）→ 窗口坐标偏移：窗口客户端 (0,0) = 虚拟 (0,0)
-        //（`OverlayWindow::create` 保证），虚拟坐标即窗口坐标，直接使用。
         let _ = self.content.SetOffset(Vector3 {
             X: want.x,
             Y: want.y,
@@ -292,19 +313,17 @@ impl Compositor {
         self.surface_rect = want;
     }
 
-    /// 同步模糊视觉与 `scene.fences`：创建/更新/移除每个模糊栅栏的
-    /// BackdropBrush + 高斯模糊视觉。非模糊栅栏回收视觉。
+    /// 同步模糊视觉与 `scene.fences`（以及控制中心毛玻璃背景）：
+    /// 隐藏或全透明的栅栏回收模糊视觉，不消耗合成器带宽。
     fn sync_blurs(&mut self, scene: &Scene) {
-        // 确保 vec 与栅栏对齐（不足补 None）
-        while self.blurs.len() < scene.fences.len() {
+        let need_slots = scene.fences.len() + usize::from(scene.console.is_some());
+        while self.blurs.len() < need_slots {
             self.blurs.push(None);
         }
         for (i, f) in scene.fences.iter().enumerate() {
-            if f.blur {
-                self.sync_blur(i, f);
+            if f.blur && !f.hidden && f.alpha > 0.01 {
+                self.sync_blur_rect(i, f.x, f.y, f.width, f.height, f.alpha);
             } else {
-                // edition 2024 下 `if let` 的临时值会在进入 else 前析构；先把取值
-                // 提出来，使两个 edition 的行为一致（也避免 clippy 要求折叠回去）。
                 let taken = self.blurs[i].take();
                 if let Some(bv) = taken
                     && let Ok(children) = self.root.Children()
@@ -314,8 +333,18 @@ impl Compositor {
                 }
             }
         }
-        // 回收尾部多余视觉（栅栏数量减少时）
-        while self.blurs.len() > scene.fences.len() {
+        // 控制中心实时毛玻璃视觉（放在栅栏槽位之后，与 D2D 控制中心圆角/位置同步）
+        if let Some(c) = &scene.console {
+            let idx = scene.fences.len();
+            if c.panel > 0.05 && c.width > 1.0 && c.height > 1.0 {
+                self.sync_blur_rect(idx, c.x, c.y, c.width, c.height, c.panel.min(1.0));
+            } else if let Some(bv) = self.blurs[idx].take()
+                && let Ok(children) = self.root.Children()
+            {
+                let _ = children.Remove(&bv.visual);
+            }
+        }
+        while self.blurs.len() > need_slots {
             if let Some(Some(bv)) = self.blurs.pop()
                 && let Ok(children) = self.root.Children()
                 && let Err(e) = children.Remove(&bv.visual)
@@ -325,49 +354,42 @@ impl Compositor {
         }
     }
 
-    /// 同步单个模糊栅栏（`scene.fences[i]`，`f.blur == true`）。
-    fn sync_blur(&mut self, i: usize, f: &SceneFence) {
-        // 惰性创建共享效果刷（BackdropBrush + 高斯模糊）。失败→该栅栏降级为无模糊
-        // （内容表面本就在模糊栅栏区透明，仅图标/标题），不影响其余栅栏。
+    /// 同步单个模糊视觉矩形（供模糊栅栏与控制中心实时毛玻璃共用）。
+    fn sync_blur_rect(&mut self, i: usize, x: f32, y: f32, w: f32, h: f32, alpha: f32) {
         if self.blur_brush.is_none() {
             match self.create_blur_brush() {
                 Ok(b) => self.blur_brush = Some(b),
                 Err(e) => {
-                    tracing::warn!(?e, "创建高斯模糊效果刷失败，Blur 栅栏降级为透明");
+                    tracing::warn!(?e, "创建高斯模糊效果刷失败，降级为半透明纯色");
                     self.blurs[i] = None;
                     return;
                 }
             }
         }
         let brush = self.blur_brush.as_ref().expect("上面刚赋值");
-        // 窗口客户端 (0,0) = 虚拟 (0,0)：栅栏虚拟坐标直接作为窗口坐标（见 create）。
-        let x = f.x;
-        let y = f.y;
-        let (w, h) = (f.width, f.height);
         let corner = self.theme.fence_corner_radius;
         match &mut self.blurs[i] {
             Some(bv) => {
-                // 几何/透明度变化时才提交
                 let changed = bv.x != x
                     || bv.y != y
                     || bv.w != w
                     || bv.h != h
                     || bv.corner != corner
-                    || bv.opacity != f.alpha;
+                    || bv.opacity != alpha;
                 if changed {
                     bv.x = x;
                     bv.y = y;
                     bv.w = w;
                     bv.h = h;
                     bv.corner = corner;
-                    bv.opacity = f.alpha;
+                    bv.opacity = alpha;
                     if let Err(e) = bv.visual.SetOffset(Vector3 { X: x, Y: y, Z: 0.0 }) {
                         tracing::warn!(?e, i, "更新模糊视觉偏移失败");
                     }
                     if let Err(e) = bv.visual.SetSize(Vector2 { X: w, Y: h }) {
                         tracing::warn!(?e, i, "更新模糊视觉尺寸失败");
                     }
-                    if let Err(e) = bv.visual.SetOpacity(f.alpha) {
+                    if let Err(e) = bv.visual.SetOpacity(alpha) {
                         tracing::warn!(?e, i, "更新模糊视觉透明度失败");
                     }
                     if let Err(e) = bv.geom.SetCornerRadius(Vector2 {
@@ -376,16 +398,14 @@ impl Compositor {
                     }) {
                         tracing::warn!(?e, i, "更新圆角半径失败");
                     }
-                    // 裁剪几何偏移恒为 (0,0)（视觉本地空间），不随栅栏移动而变；
-                    // 移动/缩放只更新几何尺寸与视觉自身的偏移/尺寸。
                     if let Err(e) = bv.geom.SetSize(Vector2 { X: w, Y: h }) {
                         tracing::warn!(?e, i, "更新裁剪几何尺寸失败");
                     }
                 }
             }
-            None => match self.create_blur_visual(brush, &RectF { x, y, w, h }, corner, f.alpha) {
+            None => match self.create_blur_visual(brush, &RectF { x, y, w, h }, corner, alpha) {
                 Ok(bv) => self.blurs[i] = Some(bv),
-                Err(e) => tracing::warn!(?e, i, "创建模糊视觉失败，该栅栏降级为透明"),
+                Err(e) => tracing::warn!(?e, i, "创建模糊视觉失败，降级为半透明"),
             },
         }
     }

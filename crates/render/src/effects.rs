@@ -103,8 +103,8 @@ impl IGraphicsEffectD2D1Interop_Impl for GaussianBlurEffect_Impl {
             0 => PropertyValue::CreateSingle(self.stddev)?.cast(),
             // Optimization：1=BALANCED（D2D 默认）
             1 => PropertyValue::CreateUInt32(1)?.cast(),
-            // BorderMode：0=SOFT（D2D 默认）
-            2 => PropertyValue::CreateUInt32(0)?.cast(),
+            // BorderMode：1=HARD，消除桌面边缘采样暗边（backdrop blur 标准设置）
+            2 => PropertyValue::CreateUInt32(1)?.cast(),
             _ => Err(E_BOUNDS.into()),
         }
     }

@@ -24,6 +24,7 @@
 pub mod compositor;
 pub mod device;
 pub mod draw;
+mod draw_console;
 pub mod effects;
 pub mod overlay;
 pub mod scene;
@@ -34,12 +35,15 @@ pub use compositor::Compositor;
 pub use device::RenderDevice;
 pub use draw::{IconStore, TextFormats, draw_scene};
 pub use overlay::{
-    ConsoleHit, ConsoleZone, FenceHit, GRIP_SIZE, HitModel, IconHit, OverlayEvent, OverlayWindow,
-    RectF, ResizeZone, WM_APP_QUIT, WM_SYLVA_INJECT, run_message_loop,
+    CONSOLE_HOTKEY_ID, ConsoleHit, ConsoleZone, FenceHit, GRIP_SIZE, HitModel, IconHit,
+    OverlayEvent, OverlayWindow, QUICK_HIDE_HOTKEY_ID, QUIT_HOTKEY_ID, RectF, ResizeZone,
+    SEARCH_HOTKEY_ID, SearchHit, ToastHit, WM_APP_QUIT, WM_SYLVA_DESKTOP_CHANGED, WM_SYLVA_INJECT,
+    run_message_loop,
 };
 pub use scene::{
     ConsolePage, GuideLine, ListColumns, OverflowCell, Scene, SceneConsole, SceneEdit, SceneFence,
-    SceneFenceDetail, SceneFenceRow, SceneHud, SceneIcon,
+    SceneFenceDetail, SceneFenceRow, SceneHotkeyRow, SceneHud, SceneIcon, SceneRecoveryView,
+    SceneSearchBar, SceneSearchResult, SceneSnapshotRow, SceneSystemView, SceneToast,
 };
 pub use surface::{CompositionSurface, Frame};
 pub use theme::Theme;

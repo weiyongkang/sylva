@@ -1,10 +1,9 @@
 //! 右键/托盘菜单：菜单构建、动作分发、剪贴板与文件选择。
 
-use crate::history::{capture_fence, record};
 use crate::*;
-use sylva_core::history::UndoAction;
 
 pub(crate) const MENU_ICON_OPEN: usize = 1;
+const MENU_ICON_COPY: usize = 3;
 
 /// “添加栅栏”菜单动作。
 pub(crate) enum AddFenceAction {
@@ -29,14 +28,42 @@ pub(crate) const MENU_ICON_REMOVE: usize = 2;
 pub(crate) const MENU_PASTE: usize = 2500;
 pub(crate) const MENU_DELETE_FENCE: usize = 5000;
 pub(crate) const MENU_RENAME_FENCE: usize = 6000;
-const MENU_NEW_BLANK_FENCE: usize = 6100;
 const MENU_CHANGE_FENCE_FOLDER: usize = 6101;
 const MENU_DETACH_PORTAL: usize = 6102;
-const MENU_SET_INBOX: usize = 6103;
 const MENU_MANAGE_FENCE: usize = 6104;
 const MENU_SELECT_ALL: usize = 6105;
 const MENU_TOGGLE_HIDDEN: usize = 6106;
-const MENU_TOGGLE_DESKTOP: usize = 6107;
+const MENU_TOGGLE_FOLD: usize = 6108;
+const MENU_OPEN_PORTAL_DIR: usize = 6109;
+const MENU_SORT_NAME: usize = 6110;
+const MENU_SORT_KIND: usize = 6111;
+const MENU_SORT_TIME: usize = 6112;
+const MENU_TOGGLE_HIDE_CLASSIFIED: usize = 6113;
+const MENU_TOGGLE_AUTO_UNFOLD: usize = 6114;
+
+/// 弹出纯 Sylva 菜单的统一封装：先置前台再弹出，结束后发 `WM_NULL` 确保点外部必收起。
+fn track_popup(menu: HMENU, hwnd: HWND, sx: i32, sy: i32) -> usize {
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd);
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_NONOTIFY,
+            sx,
+            sy,
+            Some(0),
+            hwnd,
+            None,
+        )
+        .0 as usize;
+        let _ = PostMessageW(
+            Some(hwnd),
+            windows::Win32::UI::WindowsAndMessaging::WM_NULL,
+            WPARAM(0),
+            LPARAM(0),
+        );
+        cmd
+    }
+}
 pub(crate) fn handle_tray_menu(rt: &mut Runtime) {
     const MENU_TRAY_CONSOLE: usize = 8200;
     const MENU_TRAY_QUIT: usize = 8201;
@@ -44,6 +71,7 @@ pub(crate) fn handle_tray_menu(rt: &mut Runtime) {
     const MENU_TRAY_SNAPSHOT: usize = 8203;
     const MENU_TRAY_QUICK_HIDE: usize = 8204;
     const MENU_TRAY_AUTOSTART: usize = 8205;
+    const MENU_TRAY_LOCK_FENCES: usize = 8206;
     let menu = popup_menu();
     if menu.is_invalid() {
         return;
@@ -66,6 +94,13 @@ pub(crate) fn handle_tray_menu(rt: &mut Runtime) {
             "隐藏所有栅栏（Ctrl+Alt+H）"
         });
         let _ = AppendMenuW(menu, MF_STRING, MENU_TRAY_QUICK_HIDE, PCWSTR(s.as_ptr()));
+        let lock_flags = if rt.desk.settings.lock_fences {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING
+        };
+        let s = wide("锁定栅栏布局");
+        let _ = AppendMenuW(menu, lock_flags, MENU_TRAY_LOCK_FENCES, PCWSTR(s.as_ptr()));
         let autostart_flags = if rt.desk.settings.autostart {
             MF_STRING | MF_CHECKED
         } else {
@@ -83,18 +118,7 @@ pub(crate) fn handle_tray_menu(rt: &mut Runtime) {
         let _ = AppendMenuW(menu, MF_STRING, MENU_TRAY_QUIT, PCWSTR(s.as_ptr()));
     }
     let (sx, sy) = cursor_screen();
-    let cmd = unsafe {
-        TrackPopupMenu(
-            menu,
-            TPM_RETURNCMD | TPM_NONOTIFY,
-            sx,
-            sy,
-            Some(0),
-            rt.hwnd,
-            None,
-        )
-        .0 as usize
-    };
+    let cmd = track_popup(menu, rt.hwnd, sx, sy);
     unsafe {
         let _ = DestroyMenu(menu);
     }
@@ -107,6 +131,16 @@ pub(crate) fn handle_tray_menu(rt: &mut Runtime) {
         }
         MENU_TRAY_QUICK_HIDE => {
             crate::toggle_quick_hide(rt);
+        }
+        MENU_TRAY_LOCK_FENCES => {
+            rt.desk.settings.lock_fences = !rt.desk.settings.lock_fences;
+            let _ = rt.store.save(&rt.desk);
+            let msg = if rt.desk.settings.lock_fences {
+                "已锁定栅栏布局（防止误拖/误缩放）"
+            } else {
+                "已解锁栅栏布局"
+            };
+            crate::show_toast(rt, msg, ToastAction::Info);
         }
         MENU_TRAY_AUTOSTART => {
             let enable = !rt.desk.settings.autostart;
@@ -140,22 +174,27 @@ pub(crate) enum IconMenuAction {
     Remove,
 }
 
-/// 栅栏右键菜单动作（精简版：粘贴 / 重命名 / 删除）。
+/// 栅栏右键菜单动作（悬浮在栅栏标题/空白位置时仅显示此专属菜单）。
 pub(crate) enum FenceMenuAction {
-    NewBlank,
     Paste,
+    ToggleFold,
     Rename,
+    Sort(sylva_core::commands::SortBy),
+    SelectAll,
+    ToggleHideClassified,
+    ToggleAutoUnfold,
+    OpenPortalDir,
     ChangeFolder,
     DetachPortal,
-    SetInbox,
     ManageInConsole,
-    SelectAll,
     ToggleHidden,
-    ToggleDesktop,
     Delete,
 }
 
-/// 处理右键：弹出上下文菜单并执行选中动作（菜单为模态，阻塞到关闭）。
+/// 处理右键：
+/// - 落在栅栏内图标上（含桌面收件箱、文件夹门户及多选）：弹出完整 Windows 原生文件右键菜单
+///   （隐藏会真删磁盘文件的原生删除动词），并在分隔线末尾追加 1 项「Sylva」子菜单；
+/// - 落在栅栏标题/空白位置：只弹出 Sylva 栅栏专属右键菜单。
 pub(crate) fn handle_context_menu(
     rt: &mut Runtime,
     fence: usize,
@@ -163,37 +202,19 @@ pub(crate) fn handle_context_menu(
     _pos: (f32, f32),
 ) {
     let (sx, sy) = cursor_screen();
-    let read_only = rt
-        .desk
-        .fences
-        .get(fence)
-        .map(|f| f.kind == FenceKind::DesktopInbox)
-        .unwrap_or(false);
-    // 桌面收件箱是只读镜像：图标只提供“打开”，不提供删除/重命名/移出，
-    // 避免通过右键修改真实桌面内容。
-    if read_only && let Some(ii) = icon {
+    if let Some(ii) = icon {
         let key = (fence, ii);
-        if !rt.selected.contains(&key) {
+        let multi = rt.selected.len() > 1 && rt.selected.contains(&key);
+        if !multi {
             rt.selected = vec![key];
         }
-        if inbox_icon_context_menu(rt.hwnd, sx, sy) {
-            launch_fence_icon(rt, fence, ii);
-        }
-        return;
-    }
-    if let Some(ii) = icon {
-        // 该项文件路径（打开/删除判定也要用）
-        let path = rt
+        let read_only = rt
             .desk
             .fences
             .get(fence)
-            .and_then(|f| f.icon_ids.get(ii))
-            .and_then(|id| rt.desk.icons.get(id))
-            .and_then(|ic| ic.path.clone());
-        // 该项是否由 Sylva 管理（库内项 / 链接镜像项 / 虚拟项，added=true）：
-        // 栅栏内容与文件夹同步，「移出栅栏」与「删除」等价（镜像项移出即删文件、
-        // 库内项移出即删引用），菜单不再重复提供「移出栅栏」，只留「删除」。
-        // 真实桌面图标（added=false）不同：移出=回未分组区，删除=回收站，保留「移出」。
+            .map(|f| f.kind.is_read_only())
+            .unwrap_or(false)
+            || (multi && selection_has_read_only(rt));
         let managed = rt
             .desk
             .fences
@@ -202,11 +223,95 @@ pub(crate) fn handle_context_menu(
             .and_then(|id| rt.desk.icons.get(id))
             .map(|ic| ic.is_collected())
             .unwrap_or(false);
-        // 多选集合：右键集合中的任意一项 → 集合操作（打开全部 / 复制 / 移出 / 删除）。
-        // 右键未选中的项 → 先单选该项，再走单项逻辑（资源管理器行为）。
-        let key = (fence, ii);
-        let multi = rt.selected.len() > 1 && rt.selected.contains(&key);
-        if multi {
+        let targets: Vec<(usize, usize)> = if multi {
+            rt.selected.clone()
+        } else {
+            vec![key]
+        };
+        let paths: Vec<String> = targets
+            .iter()
+            .filter_map(|&(f_idx, i_idx)| {
+                rt.desk
+                    .fences
+                    .get(f_idx)
+                    .and_then(|f| f.icon_ids.get(i_idx))
+                    .and_then(|id| rt.desk.icons.get(id))
+                    .and_then(|ic| ic.path.clone())
+            })
+            .collect();
+
+        if !paths.is_empty() {
+            let opts = shell_menu::IconMenuOptions {
+                read_only,
+                managed,
+                desktop_mode: rt.desk.desktop_mode,
+            };
+            match shell_menu::show_items(&paths, rt.hwnd, sx, sy, opts) {
+                shell_menu::ShellMenuResult::Remove => {
+                    if multi {
+                        remove_selected(rt);
+                    } else {
+                        remove_fence_icon(rt, fence, ii);
+                    }
+                    return;
+                }
+                shell_menu::ShellMenuResult::Rename => {
+                    if !read_only && !multi {
+                        start_inplace_rename(rt, EditTarget::Item { fence, icon: ii });
+                    }
+                    return;
+                }
+                shell_menu::ShellMenuResult::OpenConsole => {
+                    rt.selected_fence = fence.min(rt.desk.fences.len().saturating_sub(1));
+                    rt.console_page = ConsolePage::Fence;
+                    rt.desk.console_open = true;
+                    rt.detail_scroll = 0.0;
+                    let _ = rt.store.save(&rt.desk);
+                    crate::start_panel_tween(rt, 1.0);
+                    return;
+                }
+                shell_menu::ShellMenuResult::ToggleDesktop => {
+                    crate::toggle_desktop(rt);
+                    return;
+                }
+                shell_menu::ShellMenuResult::Invoked => {
+                    let mut pruned = false;
+                    let vanished: Vec<String> = targets
+                        .iter()
+                        .filter_map(|&(f_idx, i_idx)| {
+                            let id = rt
+                                .desk
+                                .fences
+                                .get(f_idx)
+                                .and_then(|f| f.icon_ids.get(i_idx))?;
+                            let p = rt.desk.icons.get(id)?.path.as_deref()?;
+                            (!std::path::Path::new(p).exists()).then(|| id.clone())
+                        })
+                        .collect();
+                    for id in vanished {
+                        remove_icon_entirely(rt, &id);
+                        pruned = true;
+                    }
+                    if pruned {
+                        let _ = rt.store.save(&rt.desk);
+                    }
+                    return;
+                }
+                shell_menu::ShellMenuResult::Canceled => return,
+                shell_menu::ShellMenuResult::Failed => {
+                    tracing::warn!(count = paths.len(), "Shell 右键菜单创建失败，退回简版菜单");
+                }
+            }
+        }
+
+        // 仅在无路径（虚拟项）或 Shell COM 异常时退回简版菜单。
+        if read_only {
+            match read_only_icon_context_menu(rt.hwnd, sx, sy) {
+                Some(ReadOnlyMenuAction::Open) => open_selected(rt),
+                Some(ReadOnlyMenuAction::Copy) => copy_selected(rt),
+                None => {}
+            }
+        } else if multi {
             match multi_icon_context_menu(rt.hwnd, sx, sy, managed) {
                 Some(MultiMenuAction::Open) => open_selected(rt),
                 Some(MultiMenuAction::Copy) => copy_selected(rt),
@@ -214,72 +319,118 @@ pub(crate) fn handle_context_menu(
                 Some(MultiMenuAction::Delete) => delete_selected(rt),
                 None => {}
             }
-            return;
-        }
-        if !rt.selected.contains(&key) {
-            rt.selected = vec![key];
-        }
-        // 有文件路径的项走真实 Shell 右键菜单（等同桌面右键）；虚拟项（无路径）
-        // 退回简版「打开」菜单。Shell 菜单在主线程模态弹出，与 Windows 右键
-        // 行为一致；慢扩展已由后台预热（见 shell_menu::show），首次右键不卡死。
-        match path {
-            Some(p) => match shell_menu::show(&p, rt.hwnd, sx, sy, managed, rt.desk.desktop_mode) {
-                shell_menu::ShellMenuResult::Remove => remove_fence_icon(rt, fence, ii),
-                shell_menu::ShellMenuResult::Rename => {
-                    start_inplace_rename(rt, EditTarget::Item { fence, icon: ii })
-                }
-                shell_menu::ShellMenuResult::ToggleDesktop => crate::toggle_desktop(rt),
-                shell_menu::ShellMenuResult::Invoked => {
-                    // 原生动词执行后（如「删除」）：文件若已被移走/删除，立即清掉
-                    // 栅栏里的死图标，等价于资源管理器删除后刷新视图。
-                    if !std::path::Path::new(&p).exists() {
-                        if let Some(id) = rt
-                            .desk
-                            .fences
-                            .get(fence)
-                            .and_then(|f| f.icon_ids.get(ii))
-                            .cloned()
-                        {
-                            remove_icon_entirely(rt, &id);
-                        }
-                        let _ = rt.store.save(&rt.desk);
-                    }
-                }
-                // 真实 Shell 菜单没弹出来（路径无效 / COM 异常 / 工作线程失败等）：
-                // 退回简版菜单，保证右键必有反馈，不让「Windows 右击列表」静默消失。
-                shell_menu::ShellMenuResult::Failed => {
-                    tracing::warn!(path = %p, "Shell 右键菜单创建失败，退回简版菜单");
-                    match icon_context_menu(rt.hwnd, sx, sy, managed) {
-                        Some(IconMenuAction::Open) => launch_fence_icon(rt, fence, ii),
-                        Some(IconMenuAction::Remove) => remove_fence_icon(rt, fence, ii),
-                        None => {}
-                    }
-                }
-                // 用户取消菜单（Esc / 点击别处）：什么都不做。
-                // 旧实现把「取消」误当成「创建失败」，取消了还会再弹一次简版菜单。
-                shell_menu::ShellMenuResult::Canceled => {}
-            },
-            None => match icon_context_menu(rt.hwnd, sx, sy, managed) {
+        } else {
+            match icon_context_menu(rt.hwnd, sx, sy, managed) {
                 Some(IconMenuAction::Open) => launch_fence_icon(rt, fence, ii),
                 Some(IconMenuAction::Remove) => remove_fence_icon(rt, fence, ii),
                 None => {}
-            },
+            }
         }
     } else if let Some(action) = fence_context_menu(rt, fence, sx, sy) {
         match action {
-            FenceMenuAction::NewBlank => {
-                crate::create_blank_fence(rt);
-            }
             FenceMenuAction::Paste => {
                 let paths = clipboard_file_paths();
                 if !paths.is_empty() {
-                    add_paths_to_fence(rt, fence, &paths);
+                    let before = rt.desk.clone();
+                    let outcome = add_paths_to_fence(rt, fence, &paths);
+                    if crate::persist::commit_or_rollback(rt, before, "粘贴到栅栏")
+                        && !outcome.rejected.is_empty()
+                    {
+                        let text = if outcome.accepted.is_empty() {
+                            format!("粘贴失败：{} 项", outcome.rejected.len())
+                        } else {
+                            format!(
+                                "已粘贴 {} 项 · {} 项失败",
+                                outcome.accepted.len(),
+                                outcome.rejected.len()
+                            )
+                        };
+                        crate::show_toast(rt, text, ToastAction::Info);
+                    }
                 } else {
                     tracing::info!("剪贴板中没有文件，跳过粘贴");
                 }
             }
+            FenceMenuAction::ToggleFold => {
+                crate::toggle_fence_fold(rt, fence);
+            }
             FenceMenuAction::Rename => {
                 start_inplace_rename(rt, EditTarget::FenceTitle { fence });
+            }
+            FenceMenuAction::Sort(by) => {
+                if let Some(fid) = rt.desk.fences.get(fence).map(|f| f.id) {
+                    let before = rt.desk.clone();
+                    if let Ok(true) = sylva_core::commands::sort_fence_icons(&mut rt.desk, fid, by)
+                        && crate::persist::commit_or_rollback(rt, before, "栅栏排序")
+                    {
+                        crate::show_toast(rt, "已重新排序栅栏项目", ToastAction::Info);
+                    }
+                }
+            }
+            FenceMenuAction::SelectAll => {
+                rt.selected = rt
+                    .desk
+                    .visible_icon_indices(fence)
+                    .into_iter()
+                    .map(|i| (fence, i))
+                    .collect();
+            }
+            FenceMenuAction::ToggleHideClassified => {
+                let before = rt.desk.clone();
+                let mut enabled = None;
+                if let Some(f) = rt.desk.fences.get_mut(fence)
+                    && f.kind == FenceKind::DesktopInbox
+                {
+                    f.appearance.hide_classified = !f.appearance.hide_classified;
+                    enabled = Some(f.appearance.hide_classified);
+                }
+                if let Some(on) = enabled
+                    && crate::persist::commit_or_rollback(rt, before, "切换收件箱已归类过滤")
+                {
+                    rt.selected.clear();
+                    rt.hover = None;
+                    rt.grid_peek = None;
+                    crate::reanchor_fences(rt);
+                    let msg = if on {
+                        let hidden = rt.desk.hidden_classified_count(fence);
+                        if hidden > 0 {
+                            format!("已隐藏 {} 项已在其他栅栏中的桌面图标", hidden)
+                        } else {
+                            "已开启：隐藏其他栅栏已有项".to_string()
+                        }
+                    } else {
+                        "已关闭过滤：显示全部桌面图标".to_string()
+                    };
+                    crate::show_toast(rt, msg, ToastAction::Info);
+                }
+            }
+            FenceMenuAction::ToggleAutoUnfold => {
+                let before = rt.desk.clone();
+                let mut on = None;
+                if let Some(f) = rt.desk.fences.get_mut(fence) {
+                    f.appearance.auto_unfold = !f.appearance.auto_unfold;
+                    on = Some(f.appearance.auto_unfold);
+                }
+                if let Some(enabled) = on
+                    && crate::persist::commit_or_rollback(rt, before, "切换悬停自动展开")
+                {
+                    let msg = if enabled {
+                        "已开启：折叠态悬停标题自动展开"
+                    } else {
+                        "已关闭：折叠态悬停自动展开"
+                    };
+                    crate::show_toast(rt, msg, ToastAction::Info);
+                }
+            }
+            FenceMenuAction::OpenPortalDir => {
+                if let Some(dir) = rt
+                    .desk
+                    .fences
+                    .get(fence)
+                    .and_then(|f| f.storage_path.clone())
+                {
+                    crate::open_folder_in_explorer(&dir);
+                }
             }
             FenceMenuAction::ChangeFolder => {
                 if let Some(dir) = pick_folder(rt.hwnd) {
@@ -293,41 +444,14 @@ pub(crate) fn handle_context_menu(
                 }
                 let before = rt.desk.clone();
                 if let Some(f) = rt.desk.fences.get_mut(fence) {
+                    let fid = f.id;
                     f.kind = FenceKind::Manual;
                     f.storage_path = None;
                     f.suppressed_paths.clear();
+                    rt.portal_unavailable.remove(&fid);
                 }
                 crate::persist::commit_or_rollback(rt, before, "解除文件夹门户");
-            }
-            FenceMenuAction::SetInbox => {
-                let Some(desktop) = crate::scene::shell_desktop_path() else {
-                    tracing::warn!("未找到桌面路径，无法设置收件箱");
-                    return;
-                };
-                if let Err(e) = crate::snapshot::snapshot_before(rt, "设置桌面收件箱") {
-                    tracing::warn!("设置收件箱前保存快照失败，取消操作: {e}");
-                    return;
-                }
-                if rt
-                    .desk
-                    .fences
-                    .iter()
-                    .enumerate()
-                    .any(|(i, f)| i != fence && f.kind == FenceKind::DesktopInbox)
-                {
-                    tracing::warn!("已存在桌面收件箱；请先移除旧收件箱或把它改为普通栅栏");
-                    return;
-                }
-                let before = rt.desk.clone();
-                if let Some(f) = rt.desk.fences.get_mut(fence) {
-                    f.kind = FenceKind::DesktopInbox;
-                    f.storage_path = Some(desktop);
-                    f.suppressed_paths.clear();
-                }
-                if reconcile_fences(rt) {
-                    tracing::info!("桌面收件箱已重新同步");
-                }
-                crate::persist::commit_or_rollback(rt, before, "设置桌面收件箱");
+                crate::restart_watchers(rt);
             }
             FenceMenuAction::ManageInConsole => {
                 rt.selected_fence = fence;
@@ -337,80 +461,50 @@ pub(crate) fn handle_context_menu(
                 let _ = rt.store.save(&rt.desk);
                 crate::start_panel_tween(rt, 1.0);
             }
-            FenceMenuAction::SelectAll => {
-                if let Some(f) = rt.desk.fences.get(fence) {
-                    rt.selected = (0..f.icon_ids.len()).map(|i| (fence, i)).collect();
-                }
-            }
             FenceMenuAction::ToggleHidden => {
                 if let Some(f) = rt.desk.fences.get_mut(fence) {
                     f.appearance.hidden = !f.appearance.hidden;
                 }
                 let _ = rt.store.save(&rt.desk);
             }
-            FenceMenuAction::ToggleDesktop => crate::toggle_desktop(rt),
             FenceMenuAction::Delete => {
-                // 删除栅栏，不删除链接的文件夹/磁盘文件（用户数据不受影响）
-                if let Err(e) = crate::snapshot::snapshot_before(rt, "删除栅栏") {
-                    tracing::warn!("删除栅栏前保存快照失败，取消操作: {e}");
-                    return;
-                }
-                let before = rt.desk.clone();
-                if let Some((fence_snapshot, index, items)) = capture_fence(rt, fence) {
-                    record(
-                        rt,
-                        "删除栅栏",
-                        UndoAction::RestoreFence {
-                            fence: Box::new(fence_snapshot),
-                            index,
-                            items,
-                        },
-                    );
-                }
-                let ids: Vec<String> = rt
-                    .desk
-                    .fences
-                    .get(fence)
-                    .map(|f| f.icon_ids.clone())
-                    .unwrap_or_default();
-                for id in ids {
-                    rt.desk.move_icon(&id, None);
-                }
-                if fence < rt.desk.fences.len() {
-                    rt.desk.fences.remove(fence);
-                }
-                crate::persist::commit_or_rollback(rt, before, "删除栅栏");
+                crate::delete_fence_at(rt, fence);
             }
         }
     }
 }
 
-/// 桌面收件箱图标菜单：只读，仅允许打开。
-pub(crate) fn inbox_icon_context_menu(hwnd: HWND, sx: i32, sy: i32) -> bool {
+/// 只读图标菜单动作：打开 / 复制（只读镜像只能复制出去）。
+pub(crate) enum ReadOnlyMenuAction {
+    Open,
+    Copy,
+}
+
+/// 只读镜像（收件箱 / 文件夹门户）图标菜单：打开 / 复制。
+pub(crate) fn read_only_icon_context_menu(
+    hwnd: HWND,
+    sx: i32,
+    sy: i32,
+) -> Option<ReadOnlyMenuAction> {
     let menu = popup_menu();
     if menu.is_invalid() {
-        return false;
+        return None;
     }
     unsafe {
         let s = wide("打开");
         let _ = AppendMenuW(menu, MF_STRING, MENU_ICON_OPEN, PCWSTR(s.as_ptr()));
+        let c = wide("复制");
+        let _ = AppendMenuW(menu, MF_STRING, MENU_ICON_COPY, PCWSTR(c.as_ptr()));
     }
-    let cmd = unsafe {
-        TrackPopupMenu(
-            menu,
-            TPM_RETURNCMD | TPM_NONOTIFY,
-            sx,
-            sy,
-            Some(0),
-            hwnd,
-            None,
-        )
-        .0 as usize
-    };
+    let cmd = track_popup(menu, hwnd, sx, sy);
     unsafe {
         let _ = DestroyMenu(menu);
     }
-    cmd == MENU_ICON_OPEN
+    match cmd {
+        MENU_ICON_OPEN => Some(ReadOnlyMenuAction::Open),
+        MENU_ICON_COPY => Some(ReadOnlyMenuAction::Copy),
+        _ => None,
+    }
 }
 
 /// 图标右键菜单（简版回退）：打开 / 移出栅栏（Sylva 管理项不提供移出，见 `handle_context_menu`）。
@@ -432,22 +526,11 @@ pub(crate) fn icon_context_menu(
             let _ = AppendMenuW(menu, MF_STRING, MENU_ICON_REMOVE, PCWSTR(s2.as_ptr()));
         }
     }
-    let cmd = unsafe {
-        TrackPopupMenu(
-            menu,
-            TPM_RETURNCMD | TPM_NONOTIFY,
-            sx,
-            sy,
-            Some(0),
-            hwnd,
-            None,
-        )
-        .0 as usize
-    };
+    let cmd = track_popup(menu, hwnd, sx, sy);
     unsafe {
         let _ = DestroyMenu(menu);
     }
-    match cmd as usize {
+    match cmd {
         MENU_ICON_OPEN => Some(IconMenuAction::Open),
         MENU_ICON_REMOVE => Some(IconMenuAction::Remove),
         _ => None,
@@ -488,22 +571,11 @@ pub(crate) fn multi_icon_context_menu(
         }
         let _ = AppendMenuW(menu, MF_STRING, M_DELETE, PCWSTR(wide("删除").as_ptr()));
     }
-    let cmd = unsafe {
-        TrackPopupMenu(
-            menu,
-            TPM_RETURNCMD | TPM_NONOTIFY,
-            sx,
-            sy,
-            Some(0),
-            hwnd,
-            None,
-        )
-        .0 as usize
-    };
+    let cmd = track_popup(menu, hwnd, sx, sy);
     unsafe {
         let _ = DestroyMenu(menu);
     }
-    match cmd as usize {
+    match cmd {
         M_OPEN => Some(MultiMenuAction::Open),
         M_COPY => Some(MultiMenuAction::Copy),
         M_REMOVE => Some(MultiMenuAction::Remove),
@@ -534,7 +606,6 @@ pub(crate) fn set_clipboard_paths(paths: &[String]) {
                 let buf = std::slice::from_raw_parts_mut(ptr as *mut u8, bytes_len);
                 buf.fill(0);
                 // DROPFILES 头（20 字节）：pFiles=偏移20、pt 坐标、fNC、fWide
-                // 偏移：pFiles(0..4) | pt(4..12) | fNC(12..16) | fWide(16..20)
                 buf[0..4].copy_from_slice(&(header as u32).to_le_bytes());
                 buf[16..20].copy_from_slice(&1u32.to_le_bytes()); // fWide = TRUE（UTF-16）
                 let mut off = header;
@@ -547,51 +618,19 @@ pub(crate) fn set_clipboard_paths(paths: &[String]) {
                     }
                     off += 2; // 路径结尾 \0
                 }
-                // 列表结束双 \0 的第二个由上面的 buf.fill(0) 保证（bytes_len 已计入 +2）
                 let _ = GlobalUnlock(hglobal);
-                // fWide 位于偏移 16（BOOL），fNC 位于偏移 12
-                let _ = SetClipboardData(CF_HDROP, Some(HANDLE(hglobal.0)));
+                if SetClipboardData(CF_HDROP, Some(HANDLE(hglobal.0))).is_err() {
+                    let _ = windows::Win32::Foundation::GlobalFree(Some(hglobal));
+                }
+            } else {
+                let _ = windows::Win32::Foundation::GlobalFree(Some(hglobal));
             }
         }
         let _ = CloseClipboard();
     }
 }
 
-/// 打开原生选择器（`IFileOpenDialog` + `FOS_PICKFOLDERS`，多选文件夹），返回选中的
-/// 绝对路径列表。用户取消（`HRESULT 0x800704C7`）或失败返回 None。
-///
-/// 单一「添加…」入口：Windows 系统对话框不能文件 + 文件夹混选（硬平台限制），
-/// 这里用文件夹模式多选——能选中的（文件夹）直接添加进栅栏；单个/多个文件仍可
-/// 拖拽或粘贴进栅栏。
-///
-/// COM 已在启动早期以 STA 初始化。对话框运行在自己模态消息循环里，期间到达的
-/// overlay 事件会被重入守卫丢弃——与 `TrackPopupMenu` 同一套机制，不会破坏状态。
-pub(crate) fn pick_paths(owner: HWND) -> Option<Vec<String>> {
-    unsafe {
-        let dialog: IFileOpenDialog =
-            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
-        let title = PCWSTR(wide("添加到栅栏").as_ptr());
-        dialog.SetTitle(title).ok()?;
-        let opts = FOS_PICKFOLDERS | FOS_ALLOWMULTISELECT | FOS_FORCEFILESYSTEM;
-        dialog.SetOptions(opts).ok()?;
-        if dialog.Show(Some(owner)).is_err() {
-            return None; // 取消或失败：都不添加
-        }
-        let items: IShellItemArray = dialog.GetResults().ok()?;
-        let count = items.GetCount().ok()?;
-        let mut paths = Vec::with_capacity(count as usize);
-        for i in 0..count {
-            let item: IShellItem = items.GetItemAt(i).ok()?;
-            let name: PWSTR = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
-            // FOS_PICKFOLDERS + FOS_FORCEFILESYSTEM：返回的必是文件系统路径
-            let s = name.to_string().ok()?;
-            paths.push(s);
-        }
-        Some(paths)
-    }
-}
-
-/// 选择单个文件夹（新建栅栏时用）：弹出系统文件夹选择对话框，返回选中路径。
+/// 选择单个文件夹（新建栅栏/更改门户目录时用）：弹出系统文件夹选择对话框，返回选中路径。
 pub(crate) fn pick_folder(owner: HWND) -> Option<String> {
     unsafe {
         let dialog: IFileOpenDialog =
@@ -605,11 +644,73 @@ pub(crate) fn pick_folder(owner: HWND) -> Option<String> {
         }
         let item: IShellItem = dialog.GetResult().ok()?;
         let name: PWSTR = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
-        name.to_string().ok()
+        let res = name.to_string().ok();
+        windows::Win32::System::Com::CoTaskMemFree(Some(name.0 as *const core::ffi::c_void));
+        res
     }
 }
 
-/// 栅栏右键菜单：粘贴 / 重命名 / 删除（精简版）。
+/// 导出布局配置：弹出系统「另存为」对话框（默认 `sylva-backup.json`）。
+pub(crate) fn pick_export_json(owner: HWND) -> Option<String> {
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    use windows::Win32::UI::Shell::{FileSaveDialog, IFileSaveDialog};
+    unsafe {
+        let dialog: IFileSaveDialog =
+            CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let title = wide("导出 Sylva 布局配置");
+        let _ = dialog.SetTitle(PCWSTR(title.as_ptr()));
+        let name = wide("sylva-backup.json");
+        let _ = dialog.SetFileName(PCWSTR(name.as_ptr()));
+        let ext = wide("json");
+        let _ = dialog.SetDefaultExtension(PCWSTR(ext.as_ptr()));
+        let fname = wide("Sylva 配置文件 (*.json)");
+        let fspec = wide("*.json");
+        let filters = [COMDLG_FILTERSPEC {
+            pszName: PCWSTR(fname.as_ptr()),
+            pszSpec: PCWSTR(fspec.as_ptr()),
+        }];
+        let _ = dialog.SetFileTypes(&filters);
+        let _ = dialog.SetOptions(FOS_FORCEFILESYSTEM);
+        if dialog.Show(Some(owner)).is_err() {
+            return None;
+        }
+        let item: IShellItem = dialog.GetResult().ok()?;
+        let out: PWSTR = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let res = out.to_string().ok();
+        windows::Win32::System::Com::CoTaskMemFree(Some(out.0 as *const core::ffi::c_void));
+        res
+    }
+}
+
+/// 导入布局配置：弹出系统「打开文件」对话框（过滤 `*.json`）。
+pub(crate) fn pick_import_json(owner: HWND) -> Option<String> {
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    unsafe {
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let title = wide("导入 Sylva 布局配置");
+        let _ = dialog.SetTitle(PCWSTR(title.as_ptr()));
+        let fname = wide("Sylva 配置文件 (*.json)");
+        let fspec = wide("*.json");
+        let filters = [COMDLG_FILTERSPEC {
+            pszName: PCWSTR(fname.as_ptr()),
+            pszSpec: PCWSTR(fspec.as_ptr()),
+        }];
+        let _ = dialog.SetFileTypes(&filters);
+        let _ = dialog.SetOptions(FOS_FORCEFILESYSTEM);
+        if dialog.Show(Some(owner)).is_err() {
+            return None;
+        }
+        let item: IShellItem = dialog.GetResult().ok()?;
+        let out: PWSTR = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let res = out.to_string().ok();
+        windows::Win32::System::Com::CoTaskMemFree(Some(out.0 as *const core::ffi::c_void));
+        res
+    }
+}
+
+/// 栅栏专属右键菜单（仅在悬浮于栅栏标题/空白位置右键时弹出，不混入系统桌面项）：
+/// 分组：① 当前栅栏操作（粘贴/折叠/重命名/排序/全选）② 门户与管理 ③ 危险区（收件箱隐藏）。
 pub(crate) fn fence_context_menu(
     rt: &mut Runtime,
     fence: usize,
@@ -617,92 +718,153 @@ pub(crate) fn fence_context_menu(
     sy: i32,
 ) -> Option<FenceMenuAction> {
     let hwnd = rt.hwnd;
-    let kind = rt
-        .desk
-        .fences
-        .get(fence)
-        .map(|f| f.kind)
-        .unwrap_or_default();
+    let f = rt.desk.fences.get(fence)?;
+    let kind = f.kind;
+    let hidden = f.appearance.hidden;
+    let hide_classified = f.appearance.hide_classified;
+    let auto_unfold = f.appearance.auto_unfold;
+    let folded = f.state == FenceState::Folded;
+    let foldable = f.appearance.layout != FenceLayout::Sidebar && f.appearance.show_title;
+    let has_items = !rt.desk.visible_icon_indices(fence).is_empty();
+    let has_clip_files = !kind.is_read_only() && !clipboard_file_paths().is_empty();
+
     let main = popup_menu();
     if main.is_invalid() {
         return None;
     }
     unsafe {
-        let s = wide("新建空白栅栏");
-        let _ = AppendMenuW(main, MF_STRING, MENU_NEW_BLANK_FENCE, PCWSTR(s.as_ptr()));
+        // 1. 当前栅栏操作
         if !kind.is_read_only() {
+            let flags = if has_clip_files {
+                MF_STRING
+            } else {
+                MF_STRING | MF_GRAYED
+            };
             let s = wide("粘贴文件");
-            let _ = AppendMenuW(main, MF_STRING, MENU_PASTE, PCWSTR(s.as_ptr()));
+            let _ = AppendMenuW(main, flags, MENU_PASTE, PCWSTR(s.as_ptr()));
+        }
+        if foldable {
+            let s = wide(if folded {
+                "展开此栅栏"
+            } else {
+                "折叠此栅栏"
+            });
+            let _ = AppendMenuW(main, MF_STRING, MENU_TOGGLE_FOLD, PCWSTR(s.as_ptr()));
+            let au_flags = if auto_unfold {
+                MF_STRING | MF_CHECKED
+            } else {
+                MF_STRING
+            };
+            let s = wide("折叠时悬停自动展开");
+            let _ = AppendMenuW(main, au_flags, MENU_TOGGLE_AUTO_UNFOLD, PCWSTR(s.as_ptr()));
         }
         let s = wide("重命名栅栏");
         let _ = AppendMenuW(main, MF_STRING, MENU_RENAME_FENCE, PCWSTR(s.as_ptr()));
-        let s = wide("在控制中心管理此栅栏");
-        let _ = AppendMenuW(main, MF_STRING, MENU_MANAGE_FENCE, PCWSTR(s.as_ptr()));
+        if !kind.is_read_only() && has_items {
+            let sort_sub = popup_menu();
+            if !sort_sub.is_invalid() {
+                let _ = AppendMenuW(
+                    sort_sub,
+                    MF_STRING,
+                    MENU_SORT_NAME,
+                    PCWSTR(wide("按名称").as_ptr()),
+                );
+                let _ = AppendMenuW(
+                    sort_sub,
+                    MF_STRING,
+                    MENU_SORT_KIND,
+                    PCWSTR(wide("按类型").as_ptr()),
+                );
+                let _ = AppendMenuW(
+                    sort_sub,
+                    MF_STRING,
+                    MENU_SORT_TIME,
+                    PCWSTR(wide("按修改时间").as_ptr()),
+                );
+                let _ = AppendMenuW(
+                    main,
+                    windows::Win32::UI::WindowsAndMessaging::MF_POPUP | MF_STRING,
+                    sort_sub.0 as usize,
+                    PCWSTR(wide("排序").as_ptr()),
+                );
+            }
+        }
+        let sel_flags = if has_items {
+            MF_STRING
+        } else {
+            MF_STRING | MF_GRAYED
+        };
         let s = wide("选择全部项目");
-        let _ = AppendMenuW(main, MF_STRING, MENU_SELECT_ALL, PCWSTR(s.as_ptr()));
-        let hidden = rt
-            .desk
-            .fences
-            .get(fence)
-            .map(|f| f.appearance.hidden)
-            .unwrap_or(false);
-        let s = wide(if hidden {
-            "显示此栅栏"
-        } else {
-            "隐藏此栅栏"
-        });
-        let _ = AppendMenuW(main, MF_STRING, MENU_TOGGLE_HIDDEN, PCWSTR(s.as_ptr()));
-        let s = wide(if rt.desk.desktop_mode {
-            "切换回栅栏桌面"
-        } else {
-            "切换到原始桌面"
-        });
-        let _ = AppendMenuW(main, MF_STRING, MENU_TOGGLE_DESKTOP, PCWSTR(s.as_ptr()));
+        let _ = AppendMenuW(main, sel_flags, MENU_SELECT_ALL, PCWSTR(s.as_ptr()));
+
+        // 2. 门户与管理
         let _ = AppendMenuW(main, MF_SEPARATOR, 0, PCWSTR::null());
+        if kind == FenceKind::DesktopInbox {
+            let hc_flags = if hide_classified {
+                MF_STRING | MF_CHECKED
+            } else {
+                MF_STRING
+            };
+            let s = wide("隐藏其他栅栏已有项");
+            let _ = AppendMenuW(
+                main,
+                hc_flags,
+                MENU_TOGGLE_HIDE_CLASSIFIED,
+                PCWSTR(s.as_ptr()),
+            );
+            let _ = AppendMenuW(main, MF_SEPARATOR, 0, PCWSTR::null());
+        }
         if kind == FenceKind::FolderPortal {
-            let s = wide("更改文件夹…");
+            let s = wide("打开所在文件夹");
+            let _ = AppendMenuW(main, MF_STRING, MENU_OPEN_PORTAL_DIR, PCWSTR(s.as_ptr()));
+            let s = wide("更改链接文件夹…");
             let _ = AppendMenuW(
                 main,
                 MF_STRING,
                 MENU_CHANGE_FENCE_FOLDER,
                 PCWSTR(s.as_ptr()),
             );
-            let s = wide("解除门户（保留当前引用）");
+            let s = wide("解除门户（转为普通栅栏）");
             let _ = AppendMenuW(main, MF_STRING, MENU_DETACH_PORTAL, PCWSTR(s.as_ptr()));
-        } else if kind == FenceKind::Manual {
-            let s = wide("设为桌面收件箱");
-            let _ = AppendMenuW(main, MF_STRING, MENU_SET_INBOX, PCWSTR(s.as_ptr()));
+            let _ = AppendMenuW(main, MF_SEPARATOR, 0, PCWSTR::null());
         }
-        let _ = AppendMenuW(main, MF_SEPARATOR, 0, PCWSTR::null());
-        let s = wide("删除栅栏");
-        let _ = AppendMenuW(main, MF_STRING, MENU_DELETE_FENCE, PCWSTR(s.as_ptr()));
+        let s = wide("在控制中心管理此栅栏");
+        let _ = AppendMenuW(main, MF_STRING, MENU_MANAGE_FENCE, PCWSTR(s.as_ptr()));
+        let s = wide(if hidden {
+            "显示此栅栏"
+        } else {
+            "隐藏此栅栏"
+        });
+        let _ = AppendMenuW(main, MF_STRING, MENU_TOGGLE_HIDDEN, PCWSTR(s.as_ptr()));
+
+        // 3. 危险区（桌面收件箱为系统桌面镜像，不显示无效的删除项）
+        if kind != FenceKind::DesktopInbox {
+            let _ = AppendMenuW(main, MF_SEPARATOR, 0, PCWSTR::null());
+            let s = wide("删除栅栏");
+            let _ = AppendMenuW(main, MF_STRING, MENU_DELETE_FENCE, PCWSTR(s.as_ptr()));
+        }
     }
-    let cmd = unsafe {
-        TrackPopupMenu(
-            main,
-            TPM_RETURNCMD | TPM_NONOTIFY,
-            sx,
-            sy,
-            Some(0),
-            hwnd,
-            None,
-        )
-        .0 as usize
-    };
+    let cmd = track_popup(main, hwnd, sx, sy);
     unsafe {
         let _ = DestroyMenu(main);
     }
     match cmd {
-        MENU_NEW_BLANK_FENCE => Some(FenceMenuAction::NewBlank),
         MENU_PASTE => Some(FenceMenuAction::Paste),
+        MENU_TOGGLE_FOLD => Some(FenceMenuAction::ToggleFold),
         MENU_RENAME_FENCE => Some(FenceMenuAction::Rename),
+        MENU_SORT_NAME => Some(FenceMenuAction::Sort(sylva_core::commands::SortBy::Name)),
+        MENU_SORT_KIND => Some(FenceMenuAction::Sort(sylva_core::commands::SortBy::Kind)),
+        MENU_SORT_TIME => Some(FenceMenuAction::Sort(
+            sylva_core::commands::SortBy::ModifiedDesc,
+        )),
+        MENU_SELECT_ALL => Some(FenceMenuAction::SelectAll),
+        MENU_TOGGLE_HIDE_CLASSIFIED => Some(FenceMenuAction::ToggleHideClassified),
+        MENU_TOGGLE_AUTO_UNFOLD => Some(FenceMenuAction::ToggleAutoUnfold),
+        MENU_OPEN_PORTAL_DIR => Some(FenceMenuAction::OpenPortalDir),
         MENU_CHANGE_FENCE_FOLDER => Some(FenceMenuAction::ChangeFolder),
         MENU_DETACH_PORTAL => Some(FenceMenuAction::DetachPortal),
-        MENU_SET_INBOX => Some(FenceMenuAction::SetInbox),
         MENU_MANAGE_FENCE => Some(FenceMenuAction::ManageInConsole),
-        MENU_SELECT_ALL => Some(FenceMenuAction::SelectAll),
         MENU_TOGGLE_HIDDEN => Some(FenceMenuAction::ToggleHidden),
-        MENU_TOGGLE_DESKTOP => Some(FenceMenuAction::ToggleDesktop),
         MENU_DELETE_FENCE => Some(FenceMenuAction::Delete),
         _ => None,
     }
@@ -721,18 +883,7 @@ pub(crate) fn drop_folder_menu(hwnd: HWND) -> Option<DropFolderAction> {
         let _ = AppendMenuW(menu, MF_STRING, MENU_DROP_FOLDER_PORTAL, PCWSTR(s.as_ptr()));
     }
     let (sx, sy) = crate::cursor_screen();
-    let cmd = unsafe {
-        TrackPopupMenu(
-            menu,
-            TPM_RETURNCMD | TPM_NONOTIFY,
-            sx,
-            sy,
-            Some(0),
-            hwnd,
-            None,
-        )
-        .0 as usize
-    };
+    let cmd = track_popup(menu, hwnd, sx, sy);
     unsafe {
         let _ = DestroyMenu(menu);
     }
@@ -758,18 +909,7 @@ pub(crate) fn add_fence_menu(hwnd: HWND) -> Option<AddFenceAction> {
         let _ = AppendMenuW(menu, MF_STRING, MENU_ADD_INBOX, PCWSTR(s.as_ptr()));
     }
     let (sx, sy) = crate::cursor_screen();
-    let cmd = unsafe {
-        TrackPopupMenu(
-            menu,
-            TPM_RETURNCMD | TPM_NONOTIFY,
-            sx,
-            sy,
-            Some(0),
-            hwnd,
-            None,
-        )
-        .0 as usize
-    };
+    let cmd = track_popup(menu, hwnd, sx, sy);
     unsafe {
         let _ = DestroyMenu(menu);
     }

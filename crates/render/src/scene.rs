@@ -2,8 +2,9 @@
 //!
 //! 坐标全部为**物理像素**（虚拟屏幕坐标），与 overlay 窗口客户端坐标一致。
 
+use sylva_core::config::ThemeMode;
 use sylva_core::model::{
-    CellSize, FenceLayout, FenceStyle, HoverEffect, IconShape, SidebarPosition,
+    CellSize, FenceKind, FenceLayout, FenceStyle, HoverEffect, IconShape, SidebarPosition,
 };
 
 use crate::overlay::{ConsoleZone, RectF};
@@ -40,6 +41,8 @@ pub struct SceneIcon {
     pub dragging: bool,
     /// 溢出格（Some = 该格画九宫格缩略图 + 计数，点击展开）。
     pub overflow: Option<OverflowCell>,
+    /// 该图标在 `Fence.icon_ids` 中的真实下标（桌面收件箱开启过滤时与视觉位置解耦，防止点击/拖拽错位）。
+    pub source_idx: usize,
 }
 
 /// 列表布局的详情列位置（绝对虚拟屏幕 x；名称列紧贴图标右侧，不入列）。
@@ -78,6 +81,20 @@ pub struct SceneFence {
     pub hover_effect: HoverEffect,
     /// 用户是否隐藏该栅栏。
     pub hidden: bool,
+    /// 是否只读镜像（收件箱 / 文件夹门户）：绘制「只读」锁标，弱化写操作。
+    pub read_only: bool,
+    /// 桌面收件箱因开启「隐藏其他栅栏已有项」而被过滤掉的项数（用于空状态友好文案）。
+    pub hidden_classified_count: usize,
+    /// 当前是否处于全局搜索过滤状态（用于空状态文案切换为「无匹配项」）。
+    pub search_active: bool,
+    /// 是否处于折叠态（Roll-up）：折叠时只画标题带，不画空状态提示。
+    pub folded: bool,
+    /// 当前是否是文件拖入的悬停目标：空状态提示改为「松开以收纳」。
+    pub drop_hover: bool,
+    /// 是否正在拖动/缩放（绘制抬升：更强内阴影 + 略降不透明度）。
+    pub elevated: bool,
+    /// 是否显示滚动条（悬停栅栏时才显形，避免常驻细条）。
+    pub show_scrollbar: bool,
     /// 控制中心当前选中的栅栏：绘制高对比边框。
     pub console_selected: bool,
     pub icons: Vec<SceneIcon>,
@@ -135,10 +152,12 @@ pub struct ReorderDrag {
 /// 控制中心右侧内容页。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ConsolePage {
-    /// 系统控制：桌面切换、快速隐藏、开机自启。
+    /// 系统与桌面：模式切换、主题、排布参数、一键整理。
     #[default]
     System,
-    /// 当前选中栅栏的布局/外观设置。
+    /// 恢复与快捷键：撤销、历史快照列表、快捷键一览与诊断。
+    Recovery,
+    /// 当前选中栅栏的布局/外观/维护设置。
     Fence,
 }
 
@@ -177,100 +196,196 @@ pub struct SceneTodo {
     pub row_h: f32,
 }
 
-/// 栅栏管理页：可点选的一行（选中后在下方详情区显示控制项）。
+/// 栅栏管理页左侧导航行：包含类型微标、项目计数、隐藏/折叠态与快速显隐按钮。
 #[derive(Debug, Clone)]
 pub struct SceneFenceRow {
     pub rect: RectF,
     pub title: String,
     pub selected: bool,
+    pub kind: FenceKind,
+    pub item_count: usize,
+    pub hidden: bool,
+    pub folded: bool,
+    pub eye_btn: RectF,
 }
 
-/// 栅栏管理页：选中栅栏的详情控制区（分段按钮 + 色调色板）。
+/// 系统与桌面页（右侧卡片流布局）。
+#[derive(Debug, Clone, Default)]
+pub struct SceneSystemView {
+    pub card_quick: RectF,
+    pub card_theme: RectF,
+    pub card_layout: RectF,
+    pub desktop_btn: RectF,
+    pub quick_hide_btn: RectF,
+    pub fold_all_btn: RectF,
+    pub expand_all_btn: RectF,
+    pub tidy_fences_btn: RectF,
+    pub theme_mode: ThemeMode,
+    pub theme_system: RectF,
+    pub theme_dark: RectF,
+    pub theme_light: RectF,
+    pub autostart_row: RectF,
+    pub autostart_toggle: RectF,
+    pub overlap_row: RectF,
+    pub overlap_toggle: RectF,
+    pub lock_fences_row: RectF,
+    pub lock_fences_toggle: RectF,
+    pub dblclick_hide_row: RectF,
+    pub dblclick_hide_toggle: RectF,
+    pub sys_icons_row: RectF,
+    pub sys_icons_toggle: RectF,
+    pub gap_row: RectF,
+    pub gap_minus: RectF,
+    pub gap_plus: RectF,
+    pub inset_row: RectF,
+    pub inset_minus: RectF,
+    pub inset_plus: RectF,
+    pub reset_size_btn: RectF,
+}
+
+/// 快照列表行（恢复与快捷键页）。
+#[derive(Debug, Clone)]
+pub struct SceneSnapshotRow {
+    pub id: u64,
+    pub reason: String,
+    pub time_text: String,
+    pub rect: RectF,
+    pub restore_btn: RectF,
+}
+
+/// 可自定义全局热键行（恢复与快捷键页）。
+#[derive(Debug, Clone)]
+pub struct SceneHotkeyRow {
+    pub action_idx: u8,
+    pub label: String,
+    pub keys: String,
+    pub conflict: bool,
+    pub recording: bool,
+    pub row_rect: RectF,
+    pub btn_rect: RectF,
+}
+
+/// 恢复与快捷键页（右侧卡片流布局）。
+#[derive(Debug, Clone, Default)]
+pub struct SceneRecoveryView {
+    pub card_undo: RectF,
+    pub card_snapshots: RectF,
+    pub card_hotkeys: RectF,
+    pub card_diag: RectF,
+    pub undo_count: usize,
+    pub undo_label: Option<String>,
+    pub undo_btn: RectF,
+    pub create_snapshot_btn: RectF,
+    pub snapshots: Vec<SceneSnapshotRow>,
+    pub hotkey_bindings: Vec<SceneHotkeyRow>,
+    pub reset_hotkeys_btn: RectF,
+    pub hotkeys: Vec<(String, String, RectF)>,
+    pub store_label: String,
+    pub takeover_label: String,
+    pub open_data_dir_btn: RectF,
+    pub export_config_btn: RectF,
+    pub import_config_btn: RectF,
+}
+
+/// 栅栏管理页：选中栅栏的分组流式详情区（头卡 + 门户卡 + 布局卡 + 外观卡 + 维护/危险区）。
 #[derive(Debug, Clone)]
 pub struct SceneFenceDetail {
     pub rect: RectF,
     pub title: String,
-    /// 栅栏重命名按钮。
+    pub kind: FenceKind,
+    pub item_count: usize,
+    pub invalid_count: usize,
+    pub storage_path: Option<String>,
+    pub portal_unavailable: bool,
+    /// 卡片几何（全部动态流式计算，无硬编码高度与 270px 黑洞）。
+    pub header_card: RectF,
+    pub title_rect: RectF,
+    pub inbox_card: Option<RectF>,
+    pub hide_classified: bool,
+    pub hidden_classified_count: usize,
+    pub hide_classified_toggle: RectF,
+    pub portal_card: Option<RectF>,
+    pub layout_card: RectF,
+    pub appearance_card: RectF,
+    pub danger_card: RectF,
+    /// 头卡快捷按钮。
     pub rename_btn: RectF,
-    /// 当前值（绘制时高亮对应分段按钮 / 色板项）。
+    pub fold_btn: RectF,
+    pub visibility_toggle: RectF,
+    pub folded: bool,
+    pub hidden: bool,
+    /// 门户卡按钮（仅 FolderPortal 显示）。
+    pub open_portal_btn: RectF,
+    pub storage_btn: RectF,
+    pub detach_portal_btn: RectF,
+    /// 当前值。
     pub layout: FenceLayout,
-    /// 网格单元格档位（小 / 中 / 大）。
     pub cell: CellSize,
     pub style: FenceStyle,
     pub tint: Option<[f32; 3]>,
-    /// 布局：网格 / 列表 / 侧边栏
+    pub sidebar_pos: SidebarPosition,
+    pub show_title: bool,
+    pub show_labels: bool,
+    pub overflow: sylva_core::model::OverflowMode,
+    pub grid_cols: u32,
+    pub grid_rows: u32,
+    pub fill_opacity: f32,
+    pub icon_shape: IconShape,
+    pub hover_effect: HoverEffect,
+    pub auto_unfold: bool,
+    /// 布局卡控件。
     pub layout_grid: RectF,
     pub layout_list: RectF,
     pub layout_sidebar: RectF,
-    /// 单元格档位：小 / 中 / 大
     pub size_s: RectF,
     pub size_m: RectF,
     pub size_l: RectF,
-    /// 背景风格：玻璃 / 描边 / 颜色 / 模糊
+    pub sidebar_left: RectF,
+    pub sidebar_top: RectF,
+    pub sidebar_right: RectF,
+    pub overflow_fold: RectF,
+    pub overflow_wrap: RectF,
+    pub grid_picker: RectF,
+    pub grid_picker_cell: f32,
+    pub grid_reset_auto: RectF,
+    pub grid_hint: Option<String>,
+    pub sort_name: RectF,
+    pub sort_kind: RectF,
+    pub sort_time: RectF,
+    pub auto_unfold_toggle: RectF,
+    /// 外观卡控件。
     pub style_glass: RectF,
     pub style_outline: RectF,
     pub style_filled: RectF,
     pub style_blur: RectF,
-    /// 色调：默认（恢复玻璃底色）+ 预设色板（与 App 层 TINT_PRESETS 平行）。
     pub tint_default: RectF,
     pub tints: Vec<RectF>,
-    /// 「更改位置…」按钮（存储位置行）。
-    pub storage_btn: RectF,
-    /// 当前侧边栏停靠位置（仅 Sidebar 布局显示）。
-    pub sidebar_pos: SidebarPosition,
-    /// 侧边栏位置按钮：左 / 上 / 右
-    pub sidebar_left: RectF,
-    pub sidebar_top: RectF,
-    pub sidebar_right: RectF,
-    /// 标题/名称标签显示开关。
-    pub show_title: bool,
-    pub show_labels: bool,
-    pub title_toggle: RectF,
-    pub labels_toggle: RectF,
-    /// 溢出处理：九宫格折叠 / 换行滚动。
-    pub overflow: sylva_core::model::OverflowMode,
-    pub overflow_fold: RectF,
-    pub overflow_wrap: RectF,
-    /// 网格固定列/行数（0 = 自动）。
-    pub grid_cols: u32,
-    pub grid_rows: u32,
-    pub cols_minus: RectF,
-    pub cols_plus: RectF,
-    pub rows_minus: RectF,
-    pub rows_plus: RectF,
-    /// 网格选择器：8×8 个 32px 小格；点选第 (col,row) 格 = 列数/行数。
-    pub grid_picker: RectF,
-    pub grid_picker_cell: f32,
-    /// 背景填充不透明度快捷档位。
-    pub fill_opacity: f32,
-    /// 透明度滑轨（整条）与 21 个点击分段（0..100%，5% 一步）。
+    pub custom_color: RectF,
     pub opacity_track: RectF,
     pub opacity_steps: Vec<RectF>,
-    /// 图标形状：方角 / 圆角 / 圆形。
-    pub icon_shape: IconShape,
+    pub title_toggle: RectF,
+    pub labels_toggle: RectF,
     pub shape_square: RectF,
     pub shape_rounded: RectF,
     pub shape_circle: RectF,
-    /// 悬停效果：关闭 / 高亮 / 放大。
-    pub hover_effect: HoverEffect,
     pub hover_none: RectF,
     pub hover_highlight: RectF,
     pub hover_scale: RectF,
-    /// 是否渲染该栅栏。
-    pub hidden: bool,
-    pub visibility_toggle: RectF,
-    /// 自定义色调（系统颜色选择器）。
-    pub custom_color: RectF,
+    pub apply_all_style_btn: RectF,
+    /// 维护与危险区控件。
+    pub clean_invalid_btn: RectF,
+    pub confirm_delete: bool,
+    pub delete_btn: RectF,
+    pub delete_confirm_btn: RectF,
+    pub delete_cancel_btn: RectF,
 }
 
-/// 控制台面板（控制中心：栅栏管理）。
-///
-/// 几何字段同时供绘制（draw_console）与命中模型（hit_model_from）使用，
-/// 保证点击区域与视觉一致。
+/// 控制中心面板：左侧导航 + 右侧统一可滚动卡片内容区。
 #[derive(Debug, Clone)]
 pub struct SceneConsole {
-    /// 左侧导航：系统控制行。
+    /// 左侧导航：系统与桌面 / 恢复与快捷键。
     pub system_nav: RectF,
+    pub recovery_nav: RectF,
     /// 当前右侧内容页。
     pub page: ConsolePage,
     /// 当前选中的栅栏下标（导航高亮/详情）。
@@ -279,55 +394,42 @@ pub struct SceneConsole {
     pub y: f32,
     pub width: f32,
     pub height: f32,
-    /// 标题栏高（拖动把手；关闭按钮与桌面切换按钮位于其内）。
+    /// 标题栏高（拖动把手 + 状态摘要 + 关闭按钮）。
     pub title_h: f32,
+    pub nav_w: f32,
+    pub status_summary: String,
     /// 关闭按钮矩形（标题栏右上）。
     pub close: RectF,
-    /// 「切换桌面」按钮矩形（标题栏，关闭按钮左侧）。
-    pub desktop_toggle: RectF,
-    /// 系统控制页：切换桌面 / 快速隐藏 / 开机自启。
-    pub system_desktop: RectF,
-    pub system_quick_hide: RectF,
-    pub system_autostart: RectF,
-    pub system_overlap: RectF,
-    pub system_reset_size: RectF,
-    /// 通用常量：栅栏间距 / 桌面留白（行 + −/+ 按钮）。
-    pub system_gap_row: RectF,
-    pub system_gap_minus: RectF,
-    pub system_gap_plus: RectF,
-    pub system_inset_row: RectF,
-    pub system_inset_minus: RectF,
-    pub system_inset_plus: RectF,
+    /// 通用常量当前值。
     pub fence_gap: f32,
     pub desktop_inset: f32,
-    /// 栅栏管理页：可点选栅栏行（与 `desk.fences` 平行）。
+    /// 左侧栅栏列表行与可视区。
     pub fence_rows: Vec<SceneFenceRow>,
-    /// 栅栏管理页：列表可视区（行超出部分被裁剪，命中模型据此跳过不可见行）。
     pub fence_list_view: RectF,
-    /// 栅栏列表滚动偏移与可滚动范围（绘制滚动条 + 滚轮判定用）。
     pub fence_scroll: f32,
     pub fence_scroll_max: f32,
-    /// 栅栏管理页：选中栅栏的详情控制区。
-    pub fence_detail: Option<SceneFenceDetail>,
-    /// 右侧详情的可视裁剪区与可滚动范围。
-    pub detail_view: RectF,
-    pub detail_scroll_max: f32,
-    /// 栅栏管理页：「添加栅栏」按钮。
+    /// 左侧底部「＋ 新建栅栏」按钮。
     pub add_fence: RectF,
-    /// 栅栏管理页：「删除栅栏」按钮（添加按钮下方）。
-    pub remove_btn: RectF,
+    /// 右侧统一裁剪滚动视口（System / Recovery / Fence 三页共用）。
+    pub detail_view: RectF,
+    pub detail_scroll: f32,
+    pub detail_scroll_max: f32,
+    /// 三类右侧页面内容快照。
+    pub system_view: Option<SceneSystemView>,
+    pub recovery_view: Option<SceneRecoveryView>,
+    pub fence_detail: Option<SceneFenceDetail>,
     pub fill_color: [f32; 4],
     pub border_color: [f32; 4],
-    /// 面板展开进度 0..1（0=折叠胶囊，1=完整面板）。
+    /// 面板展开进度 0..1（0=关闭，1=完整面板）。
     pub panel: f32,
-    /// 当前悬停的控制台控件（App 层经 ConsoleHover 事件写入；绘制高亮用）。
+    /// 当前悬停的控制台控件（绘制高亮反馈用）。
     pub hover_zone: Option<ConsoleZone>,
-    /// 是否处于原始桌面模式（系统控制按钮文案与状态）。
     pub desktop_mode: bool,
-    /// 开机自启当前设置（系统控制按钮状态）。
     pub autostart: bool,
-    /// 是否允许栅栏叠加。
     pub fence_overlap: bool,
+    pub lock_fences: bool,
+    pub double_click_hide: bool,
+    pub show_system_icons: bool,
 }
 
 /// 内联文本编辑的渲染数据（App 层 InlineEdit 的只读快照，绘制用）。
@@ -368,6 +470,43 @@ pub struct SceneHud {
     pub h: f32,
 }
 
+/// 撤销 toast：底部居中的轻量反馈，可带一个「撤销」动作。
+#[derive(Debug, Clone)]
+pub struct SceneToast {
+    pub text: String,
+    pub action_label: String,
+    /// 整个 toast 矩形（命中区域）。
+    pub rect: RectF,
+    /// 动作按钮矩形（None = 纯信息 toast，无按钮）。
+    pub action: Option<RectF>,
+}
+
+/// 全局搜索下拉列表单行结果。
+#[derive(Debug, Clone)]
+pub struct SceneSearchResult {
+    pub fence: usize,
+    pub icon: usize,
+    pub label: String,
+    pub fence_title: String,
+    pub bitmap_id: u64,
+    pub rect: RectF,
+    pub selected: bool,
+    pub hovered: bool,
+}
+
+/// 顶部居中浮层搜索面板（`Ctrl+F` / 全局搜索热键唤起，下方展示下拉匹配结果列表，不修改栅栏内容）。
+#[derive(Debug, Clone)]
+pub struct SceneSearchBar {
+    /// 整个浮层面板矩形（顶部输入框 + 下方结果列表）。
+    pub panel_rect: RectF,
+    /// 顶部输入框矩形。
+    pub rect: RectF,
+    pub query: String,
+    pub comp: String,
+    pub match_count: usize,
+    pub results: Vec<SceneSearchResult>,
+}
+
 /// 整屏场景（虚拟屏幕）。
 #[derive(Debug, Default)]
 pub struct Scene {
@@ -383,6 +522,10 @@ pub struct Scene {
     pub guides: Vec<GuideLine>,
     /// 尺寸徽标（拖动/缩放中；空闲时 None）。
     pub hud: Option<SceneHud>,
+    /// 撤销 toast（3s 自动消失；空闲时 None）。
+    pub toast: Option<SceneToast>,
+    /// 顶部浮层搜索条（`Ctrl+F` 激活；空闲时 None）。
+    pub search_bar: Option<SceneSearchBar>,
 }
 
 impl Scene {
@@ -395,6 +538,8 @@ impl Scene {
             console: None,
             guides: Vec::new(),
             hud: None,
+            toast: None,
+            search_bar: None,
         }
     }
 
@@ -453,6 +598,27 @@ impl Scene {
             max_y = max_y.max(c.y + c.height);
             any = true;
         }
+        if let Some(t) = &self.toast {
+            min_x = min_x.min(t.rect.x);
+            min_y = min_y.min(t.rect.y);
+            max_x = max_x.max(t.rect.x + t.rect.w);
+            max_y = max_y.max(t.rect.y + t.rect.h);
+            any = true;
+        }
+        if let Some(sb) = &self.search_bar {
+            min_x = min_x.min(sb.panel_rect.x);
+            min_y = min_y.min(sb.panel_rect.y);
+            max_x = max_x.max(sb.panel_rect.x + sb.panel_rect.w);
+            max_y = max_y.max(sb.panel_rect.y + sb.panel_rect.h);
+            any = true;
+        }
+        if let Some(e) = &self.edit {
+            min_x = min_x.min(e.rect.x);
+            min_y = min_y.min(e.rect.y);
+            max_x = max_x.max(e.rect.x + e.rect.w);
+            max_y = max_y.max(e.rect.y + e.rect.h);
+            any = true;
+        }
         if !any {
             return None;
         }
@@ -485,6 +651,12 @@ mod tests {
             icon_shape: IconShape::Square,
             hover_effect: HoverEffect::Scale,
             hidden: false,
+            read_only: false,
+            search_active: false,
+            folded: false,
+            drop_hover: false,
+            elevated: false,
+            show_scrollbar: false,
             console_selected: false,
             icons: vec![],
             layout: FenceLayout::Grid,
@@ -505,6 +677,7 @@ mod tests {
             alpha: 1.0,
             tooltip_rect: None,
             reorder_drag: None,
+            hidden_classified_count: 0,
         }
     }
 
@@ -581,6 +754,32 @@ mod tests {
         assert!(s.fences.is_empty());
         assert_eq!(s.width, 1920.0);
         assert!(s.content_rect().is_none());
+    }
+
+    #[test]
+    fn content_rect_includes_toast() {
+        let mut s = Scene::new(1920.0, 1080.0);
+        s.toast = Some(SceneToast {
+            text: "已移出 1 项".into(),
+            action_label: "撤销".into(),
+            rect: RectF {
+                x: 800.0,
+                y: 1000.0,
+                w: 240.0,
+                h: 36.0,
+            },
+            action: Some(RectF {
+                x: 980.0,
+                y: 1000.0,
+                w: 52.0,
+                h: 36.0,
+            }),
+        });
+        let r = s.content_rect().expect("toast 也应产生包围盒");
+        assert_eq!(r.x, 800.0);
+        assert_eq!(r.y, 1000.0);
+        assert_eq!(r.w, 240.0);
+        assert_eq!(r.h, 36.0);
     }
 
     #[test]

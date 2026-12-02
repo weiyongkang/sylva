@@ -46,24 +46,23 @@ fn extension_of(name: &str) -> Option<String> {
     }
 }
 
-/// 按路径补齐图标的类型标签 / 修改时间 / 大小（本地文件系统读取）。
-/// 无文件系统的虚拟项或读取失败时保持原有值，不影响加入栅栏。
-pub fn enrich(icon: &mut Icon, path: &str) {
+/// 用上层读取到的文件元数据补齐图标的类型标签 / 修改时间 / 大小（纯逻辑，不做任何文件 I/O）。
+pub fn apply_file_meta(
+    icon: &mut Icon,
+    is_file: Option<bool>,
+    size_bytes: Option<u64>,
+    modified_secs: Option<i64>,
+) {
     if icon.type_label.is_empty() {
         icon.type_label = type_label(icon.kind, &icon.display_name);
     }
-    if let Ok(md) = std::fs::metadata(path) {
-        if md.is_file() {
-            icon.size_bytes = Some(md.len());
-        } else if md.is_dir() {
-            icon.size_bytes = None;
-        }
-        if let Ok(t) = md.modified() {
-            icon.modified_secs = t
-                .duration_since(std::time::UNIX_EPOCH)
-                .ok()
-                .map(|d| d.as_secs() as i64);
-        }
+    match is_file {
+        Some(true) => icon.size_bytes = size_bytes,
+        Some(false) => icon.size_bytes = None,
+        None => {}
+    }
+    if modified_secs.is_some() {
+        icon.modified_secs = modified_secs;
     }
 }
 
@@ -160,22 +159,15 @@ mod tests {
     }
 
     #[test]
-    fn enrich_fills_details_from_real_file() {
-        let dir = std::env::temp_dir();
-        let path = dir.join("sylva_details_test.bin");
-        let _ = std::fs::write(&path, [1u8, 2, 3, 4, 5]);
-        if !path.exists() {
-            return;
-        }
+    fn apply_file_meta_fills_details_without_io() {
         let mut icon = Icon::new(
             "sylva_details_test.bin".into(),
             "sylva_details_test.bin".into(),
             ItemKind::Doc,
         );
-        enrich(&mut icon, path.to_string_lossy().as_ref());
+        apply_file_meta(&mut icon, Some(true), Some(5), Some(1_700_000_000));
         assert_eq!(icon.type_label, "BIN 文件");
         assert_eq!(icon.size_bytes, Some(5));
-        assert!(icon.modified_secs.is_some());
-        let _ = std::fs::remove_file(&path);
+        assert_eq!(icon.modified_secs, Some(1_700_000_000));
     }
 }

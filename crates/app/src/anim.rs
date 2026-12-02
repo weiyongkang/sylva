@@ -32,6 +32,21 @@ impl ConsoleAnim {
     }
 }
 
+/// 折叠/展开补间：只插值视觉高度，图标布局仍按目标态计算，靠裁剪逐步揭示/收起。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FoldAnim {
+    pub(crate) fence: usize,
+    pub(crate) from_h: f32,
+    pub(crate) t0: Instant,
+    pub(crate) dur: f32,
+}
+
+impl FoldAnim {
+    pub(crate) fn progress(&self, now: Instant) -> Option<f32> {
+        tween_progress(self.t0, self.dur, now)
+    }
+}
+
 /// 栅栏拖动/缩放补间：视觉矩形从 `from` 追赶到 `to`（模型已落到 `to`，
 /// 场景渲染用补间值，形成丝滑跟随；补间结束视觉 = 模型）。
 #[derive(Debug, Clone, Copy)]
@@ -89,6 +104,7 @@ pub(crate) fn arm_anim_timer(rt: &mut Runtime) {
     if !rt.console_anim.active()
         && rt.desktop_fade.is_none()
         && rt.fence_tweens.is_empty()
+        && rt.fold_anim.is_none()
         && !icon_hover_active(rt)
     {
         return;
@@ -110,6 +126,13 @@ pub(crate) fn advance_anim(rt: &mut Runtime) -> bool {
     // 栅栏拖动/缩放补间：结束即从表里摘除（视觉 = 模型）
     rt.fence_tweens
         .retain(|t| tween_progress(t.t0, t.dur, now).is_some());
+    // 折叠/展开补间：到期清除。
+    if rt
+        .fold_anim
+        .is_some_and(|a| tween_progress(a.t0, a.dur, now).is_none())
+    {
+        rt.fold_anim = None;
+    }
     // 面板展开/折叠补间
     if let Some(pt) = anim.panel_tween {
         match tween_progress(pt.t0, pt.dur, now) {
@@ -126,6 +149,7 @@ pub(crate) fn advance_anim(rt: &mut Runtime) -> bool {
     anim.active()
         || rt.desktop_fade.is_some()
         || !rt.fence_tweens.is_empty()
+        || rt.fold_anim.is_some()
         || icon_hover_active(rt)
 }
 

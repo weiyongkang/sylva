@@ -1,12 +1,24 @@
 //! JSON 文件后端：`<data_dir>/desk.json`，write temp → rename 原子写。
 
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 use sylva_core::config::normalize;
 use sylva_core::error::CoreError;
 use sylva_core::model::Desk;
 use sylva_core::snapshot::{Snapshot, SnapshotId, SnapshotMeta};
 use sylva_core::storage::{DeskStore, StoreKind};
+
+fn write_atomic(path: &Path, content: &str) -> Result<(), CoreError> {
+    let tmp = path.with_extension("json.tmp");
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(content.as_bytes())?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
 
 pub struct JsonStore {
     dir: PathBuf,
@@ -56,10 +68,8 @@ impl DeskStore for JsonStore {
     fn save(&self, desk: &Desk) -> Result<(), CoreError> {
         std::fs::create_dir_all(&self.dir)?;
         let path = self.desk_path();
-        let tmp = path.with_extension("json.tmp");
         let json = serde_json::to_string_pretty(desk)?;
-        std::fs::write(&tmp, json)?;
-        std::fs::rename(&tmp, &path)?;
+        write_atomic(&path, &json)?;
         Ok(())
     }
 
@@ -79,10 +89,8 @@ impl DeskStore for JsonStore {
         let dir = self.snapshots_dir();
         std::fs::create_dir_all(&dir)?;
         let path = self.snapshot_path(snapshot.id);
-        let tmp = path.with_extension("json.tmp");
         let json = serde_json::to_string_pretty(snapshot)?;
-        std::fs::write(&tmp, json)?;
-        std::fs::rename(&tmp, &path)?;
+        write_atomic(&path, &json)?;
         Ok(())
     }
 

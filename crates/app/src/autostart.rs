@@ -9,10 +9,21 @@ use std::path::{Path, PathBuf};
 
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SAM_FLAGS, REG_SZ, REG_VALUE_TYPE,
-    RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE,
+    REG_SAM_FLAGS, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegDeleteValueW,
+    RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
 use windows::core::PCWSTR;
+
+struct HkeyGuard(HKEY);
+
+impl Drop for HkeyGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = RegCloseKey(self.0);
+        }
+    }
+}
 
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const VALUE_NAME: &str = "Sylva";
@@ -102,10 +113,32 @@ pub fn registered_command() -> Result<Option<String>, String> {
     Ok(Some(String::from_utf16_lossy(&units)))
 }
 
+fn create_or_open_run(access: REG_SAM_FLAGS) -> Result<HkeyGuard, String> {
+    let mut hkey = HKEY::default();
+    let status = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(wide(RUN_KEY).as_ptr()),
+            None,
+            None,
+            REG_OPTION_NON_VOLATILE,
+            access,
+            None,
+            &mut hkey,
+            None,
+        )
+    };
+    if status == ERROR_SUCCESS {
+        Ok(HkeyGuard(hkey))
+    } else {
+        Err(format!("创建/打开 Run 键失败: {}", status.0))
+    }
+}
+
 /// 设置/清除开机自启。只操作用户级 HKCU，不需要管理员权限。
 pub fn set_enabled(enabled: bool) -> Result<(), String> {
-    let hkey = open_run(KEY_QUERY_VALUE | KEY_SET_VALUE)?;
-    let result = if enabled {
+    let hkey = create_or_open_run(KEY_QUERY_VALUE | KEY_SET_VALUE)?;
+    if enabled {
         let exe = current_exe()?;
         let command = command_line_for(&exe);
         let data: Vec<u8> = command
@@ -115,7 +148,7 @@ pub fn set_enabled(enabled: bool) -> Result<(), String> {
             .collect();
         let status = unsafe {
             RegSetValueExW(
-                hkey,
+                hkey.0,
                 PCWSTR(wide(VALUE_NAME).as_ptr()),
                 None,
                 REG_SZ,
@@ -128,17 +161,13 @@ pub fn set_enabled(enabled: bool) -> Result<(), String> {
             Err(format!("写入 Run 值失败: {}", status.0))
         }
     } else {
-        let status = unsafe { RegDeleteValueW(hkey, PCWSTR(wide(VALUE_NAME).as_ptr())) };
+        let status = unsafe { RegDeleteValueW(hkey.0, PCWSTR(wide(VALUE_NAME).as_ptr())) };
         if status == ERROR_SUCCESS || status == ERROR_FILE_NOT_FOUND {
             Ok(())
         } else {
             Err(format!("删除 Run 值失败: {}", status.0))
         }
-    };
-    unsafe {
-        let _ = RegCloseKey(hkey);
     }
-    result
 }
 
 /// 启动对账：把安装器写入的注册项与设置同步，并确保已勾选时注册项指向当前 exe。

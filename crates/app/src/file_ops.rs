@@ -7,6 +7,31 @@ use windows::Win32::Storage::FileSystem::{
 };
 
 use crate::*;
+/// 在 app 层读取本地文件元数据，交给纯逻辑 `sylva_core::details::apply_file_meta` 补齐。
+pub(crate) fn enrich_icon_from_path(icon: &mut Icon, path: &str) {
+    match std::fs::metadata(path) {
+        Ok(md) => {
+            let is_file = if md.is_file() {
+                Some(true)
+            } else if md.is_dir() {
+                Some(false)
+            } else {
+                None
+            };
+            let size = md.is_file().then_some(md.len());
+            let mtime = md
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64);
+            sylva_core::details::apply_file_meta(icon, is_file, size, mtime);
+        }
+        Err(_) => {
+            sylva_core::details::apply_file_meta(icon, None, None, None);
+        }
+    }
+}
+
 pub(crate) fn new_path_for_rename(old_path: &str, new_name: &str) -> Option<PathBuf> {
     let p = Path::new(old_path);
     let parent = p.parent()?;
@@ -33,7 +58,11 @@ pub(crate) fn new_path_for_rename(old_path: &str, new_name: &str) -> Option<Path
 /// 目标目录 = 栅栏的链接文件夹（`storage_path`，有则用）否则内部库。链接栅栏由此实现
 /// 「栅栏 → 文件夹」方向：拖入/粘贴的文件落进文件夹而非内部库。源已在目标目录内
 /// （幂等粘贴/跨栅栏移动）直接复用。位图随后在 `handle_event` 末尾随场景上传。
-pub(crate) fn add_paths_to_fence(rt: &mut Runtime, fence: usize, paths: &[String]) {
+pub(crate) fn add_paths_to_fence(rt: &mut Runtime, fence: usize, paths: &[String]) -> DropOutcome {
+    let mut outcome = DropOutcome {
+        effect: DropEffect::Link,
+        ..Default::default()
+    };
     if rt
         .desk
         .fences
@@ -42,70 +71,60 @@ pub(crate) fn add_paths_to_fence(rt: &mut Runtime, fence: usize, paths: &[String
         .unwrap_or(false)
     {
         tracing::warn!(fence, "只读镜像栅栏（收件箱/文件夹门户）拒绝拖入");
-        return;
+        outcome
+            .rejected
+            .extend(paths.iter().map(|path| DropRejection {
+                path: path.clone(),
+                reason: DropRejectReason::ReadOnlyTarget,
+            }));
+        return outcome;
     }
     for src in paths {
         let src_path = Path::new(src);
         // 引用语义（AGENTS §4 / 需求 §2.2）：只登记原路径，不复制、不移动磁盘文件。
         if !src_path.exists() {
             tracing::warn!(src, "拖入路径不存在，跳过");
+            outcome.rejected.push(DropRejection {
+                path: src.clone(),
+                reason: DropRejectReason::NotFound,
+            });
             continue;
         }
+        // 同栅栏已有同路径项：幂等成功（不重复登记）。
+        let already = rt
+            .desk
+            .fences
+            .get(fence)
+            .map(|f| {
+                f.icon_ids.iter().any(|id| {
+                    rt.desk
+                        .icons
+                        .get(id)
+                        .and_then(|ic| ic.path.as_deref())
+                        .is_some_and(|p| p.eq_ignore_ascii_case(src))
+                })
+            })
+            .unwrap_or(false);
         // 用户主动重新加入曾被抑制的路径：解除抑制，允许镜像同步恢复它。
         let key = src.to_ascii_lowercase();
         if let Some(f) = rt.desk.fences.get_mut(fence) {
             f.suppressed_paths.retain(|p| p != &key);
         }
-        register_fence_item(rt, fence, src);
-        suppress_in_other_mirrors(rt, fence, src);
+        let registered = register_fence_item(rt, fence, src);
+        if registered || already {
+            outcome.accepted.push(src.clone());
+        } else {
+            outcome.rejected.push(DropRejection {
+                path: src.clone(),
+                reason: DropRejectReason::InvalidItem,
+            });
+        }
     }
+    outcome
 }
 
-/// 从资源管理器/桌面拖入普通栅栏时，同一路径若已被桌面收件箱或文件夹门户镜像，
-/// 在那些镜像栅栏里抑制它，避免同一文件同时出现在收件箱和分类栅栏。
-fn suppress_in_other_mirrors(rt: &mut Runtime, target_fence: usize, path: &str) {
-    let key = path.to_ascii_lowercase();
-    let ids: Vec<String> = rt
-        .desk
-        .icons
-        .iter()
-        .filter(|(_, ic)| {
-            ic.path
-                .as_deref()
-                .map(|p| p.eq_ignore_ascii_case(path))
-                .unwrap_or(false)
-        })
-        .map(|(id, _)| id.clone())
-        .collect();
-    let public_desktop = crate::scene::shell_public_desktop_path().map(PathBuf::from);
-    for (i, fence) in rt.desk.fences.iter_mut().enumerate() {
-        if i == target_fence || !fence.kind.is_mirrored() {
-            continue;
-        }
-        let in_dir = fence
-            .storage_path
-            .as_deref()
-            .map(|dir| {
-                path.eq_ignore_ascii_case(dir) || path_within(Path::new(dir), Path::new(path))
-            })
-            .unwrap_or(false)
-            || (fence.kind == FenceKind::DesktopInbox
-                && public_desktop
-                    .as_ref()
-                    .map(|dir| path_within(dir, Path::new(path)))
-                    .unwrap_or(false));
-        if !in_dir {
-            continue;
-        }
-        if !fence.suppressed_paths.iter().any(|p| p == &key) {
-            fence.suppressed_paths.push(key.clone());
-        }
-        fence.icon_ids.retain(|id| !ids.contains(id));
-    }
-}
-
-/// 把一个已落在目标目录内的路径注册为栅栏图标：建 `DesktopItem`、录入元数据、
-/// 分配位图槽、追加成员、提取图标（进 `pending_uploads`）。已在本栅栏则幂等跳过。
+/// 把一个路径注册为栅栏图标：建 `DesktopItem`、录入元数据、
+/// 分配单调递增位图槽、追加成员、提取图标（进 `pending_uploads`）。已在本栅栏则幂等跳过。
 /// 拖入/粘贴（`add_paths_to_fence`）与链接文件夹镜像（`mirror_linked_fence`）共用。
 pub(crate) fn register_fence_item(rt: &mut Runtime, fence: usize, path: &str) -> bool {
     let item = match sylva_shell::items::item_from_path(path) {
@@ -116,10 +135,6 @@ pub(crate) fn register_fence_item(rt: &mut Runtime, fence: usize, path: &str) ->
         }
     };
     let id = item.id.clone();
-    // 已在本栅栏则跳过（防止同栅栏内重复）；在其它栅栏/自由区允许再添加——
-    // 「复制→粘贴到另一个栅栏」就是让同一项出现在两个栅栏里（跨栅栏粘贴失效根因）。
-    // 除同 id 外再按「同路径（小写）」判重：旧版「更改位置」迁移后 id 可能未随路径
-    // 重建（陈旧 id），避免文件夹镜像把同一文件重复加进来。
     let already = rt
         .desk
         .fences
@@ -139,7 +154,6 @@ pub(crate) fn register_fence_item(rt: &mut Runtime, fence: usize, path: &str) ->
         })
         .unwrap_or(false);
     if already {
-        // 同路径项此前可能因文件暂时不可用被标记为失效；路径恢复后清除标记。
         for ic in rt.desk.icons.values_mut() {
             if ic
                 .path
@@ -152,24 +166,44 @@ pub(crate) fn register_fence_item(rt: &mut Runtime, fence: usize, path: &str) ->
         }
         return false;
     }
-    // 录入元数据：持久化原路径引用（重启恢复图标/打开）；origin=Collected 表示收集项
-    let mut ic = Icon::new(id.clone(), item.display_name.clone(), item.kind);
-    ic.path = Some(path.to_string());
-    ic.mark_collected();
-    sylva_core::details::enrich(&mut ic, path);
-    rt.desk.icons.insert(id.clone(), ic);
-    let new_bitmap = rt.items.len() as u64;
-    rt.items.push(item);
-    rt.item_index.insert(id.clone(), rt.items.len() - 1);
-    rt.bitmap_ids.insert(id.clone(), new_bitmap);
+    let is_inbox = rt
+        .desk
+        .fences
+        .get(fence)
+        .is_some_and(|f| f.kind == FenceKind::DesktopInbox);
+    // 若元数据池中已存在（如桌面收件箱与普通栅栏并存同一文件），复用并清除失效态，不覆盖已有位图。
+    if let Some(existing_ic) = rt.desk.icons.get_mut(&id) {
+        existing_ic.invalid = false;
+        if !is_inbox {
+            existing_ic.mark_collected();
+        }
+    } else {
+        let mut ic = Icon::new(id.clone(), item.display_name.clone(), item.kind);
+        ic.path = Some(path.to_string());
+        if is_inbox {
+            ic.mark_desktop();
+        } else {
+            ic.mark_collected();
+        }
+        enrich_icon_from_path(&mut ic, path);
+        rt.desk.icons.insert(id.clone(), ic);
+    }
+    if !rt.item_index.contains_key(&id) {
+        let new_bitmap = rt.alloc_bitmap_id();
+        rt.items.push(item);
+        let idx = rt.items.len() - 1;
+        rt.item_index.insert(id.clone(), idx);
+        match sylva_shell::icons::extract_icon(&rt.items[idx], ICON_EXTRACT_SIZE) {
+            Ok(data) => {
+                rt.bitmap_ids.insert(id.clone(), new_bitmap);
+                rt.pending_uploads.push((new_bitmap, data));
+            }
+            Err(e) => tracing::warn!(path, "图标提取失败: {e}"),
+        }
+    }
+    rt.desk.free_icons.retain(|x| x != &id);
     if let Some(f) = rt.desk.fences.get_mut(fence) {
         f.icon_ids.push(id.clone());
-    }
-    // 提取图标（阻塞但命中系统图标缓存，通常很快）；失败不阻断添加
-    let idx = rt.item_index[&id];
-    match sylva_shell::icons::extract_icon(&rt.items[idx], ICON_EXTRACT_SIZE) {
-        Ok(data) => rt.pending_uploads.push((new_bitmap, data)),
-        Err(e) => tracing::warn!(path, "图标提取失败: {e}"),
     }
     true
 }
@@ -214,6 +248,7 @@ pub(crate) fn change_fence_storage(rt: &mut Runtime, fence_idx: usize, new_dir: 
         tracing::info!(fence = fence_id, "链接后新增了文件夹里的栅栏项");
     }
     crate::persist::commit_or_rollback(rt, before, "更改链接目录");
+    crate::restart_watchers(rt);
     tracing::info!(
         fence = fence_id,
         new_dir,
@@ -275,6 +310,13 @@ pub(crate) fn reconcile_invalid_refs(rt: &mut Runtime) -> bool {
         let Some(path) = ic.path.as_deref() else {
             continue;
         };
+        if sylva_shell::items::is_virtual_shell_path(path) {
+            if ic.invalid {
+                ic.invalid = false;
+                changed += 1;
+            }
+            continue;
+        }
         let exists = Path::new(path).exists();
         if ic.invalid == exists {
             ic.invalid = !exists;
@@ -287,6 +329,135 @@ pub(crate) fn reconcile_invalid_refs(rt: &mut Runtime) -> bool {
     changed > 0
 }
 
+/// 周期同步的后台快照：只复制路径/目录，不做任何 IO。
+pub(crate) struct SyncSnapshot {
+    invalid: Vec<(String, String)>,
+    fences: Vec<SyncFenceSnapshot>,
+}
+
+struct SyncFenceSnapshot {
+    fence_id: u64,
+    expected_storage: Option<String>,
+    roots: Vec<PathBuf>,
+    suppressed: HashSet<String>,
+    existing: HashSet<String>,
+    /// 镜像栅栏中位于根目录下的 `(icon_id, lower_path)`，用于检出已被删/改名的消失项。
+    mirrored_members: Vec<(String, String)>,
+}
+
+/// 在 UI 线程抓取轻量快照（克隆路径，不做 exists/read_dir）。
+pub(crate) fn capture_sync_snapshot(rt: &Runtime) -> SyncSnapshot {
+    // 校验所有带路径的图标（包含 DesktopIcon 与 Collected 来源），不再漏检桌面来源项。
+    let invalid = rt
+        .desk
+        .icons
+        .iter()
+        .filter_map(|(id, ic)| ic.path.clone().map(|path| (id.clone(), path)))
+        .collect();
+    let mut fences = Vec::new();
+    for fence in &rt.desk.fences {
+        if !fence.kind.is_mirrored() {
+            continue;
+        }
+        let roots = fence_mirror_roots(rt, fence);
+        if roots.is_empty() {
+            continue;
+        }
+        let mut existing = HashSet::new();
+        let mut mirrored_members = Vec::new();
+        for id in &fence.icon_ids {
+            if let Some(path) = rt.desk.icons.get(id).and_then(|ic| ic.path.clone())
+                && path_under_roots(&roots, &path)
+            {
+                let lower = path.to_ascii_lowercase();
+                existing.insert(lower.clone());
+                mirrored_members.push((id.clone(), lower));
+            }
+        }
+        fences.push(SyncFenceSnapshot {
+            fence_id: fence.id,
+            expected_storage: fence.storage_path.clone(),
+            roots,
+            suppressed: fence.suppressed_paths.iter().cloned().collect(),
+            existing,
+            mirrored_members,
+        });
+    }
+    SyncSnapshot { invalid, fences }
+}
+
+/// 后台线程：目录枚举与 exists 检查，产出结构化差异。
+pub(crate) fn compute_sync_diff(snapshot: SyncSnapshot) -> sylva_core::sync::SyncDiff {
+    let invalid = snapshot
+        .invalid
+        .into_iter()
+        .map(|(id, path)| {
+            let missing =
+                !sylva_shell::items::is_virtual_shell_path(&path) && !Path::new(&path).exists();
+            (id, missing)
+        })
+        .collect();
+    let mut fences = Vec::new();
+    for fence in snapshot.fences {
+        let root_available = fence.roots.iter().any(|root| root.is_dir());
+        if !root_available {
+            // 目录暂不可用（如拔盘/断网）：不误删成员，只报告不可用状态。
+            fences.push(sylva_core::sync::FenceSyncDiff {
+                fence_id: fence.fence_id,
+                expected_storage: fence.expected_storage,
+                added_paths: Vec::new(),
+                removed_ids: Vec::new(),
+                root_available: false,
+            });
+            continue;
+        }
+        let entries: Vec<PathBuf> = fence
+            .roots
+            .iter()
+            .filter(|root| root.is_dir())
+            .flat_map(|root| {
+                std::fs::read_dir(root)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|entry| entry.path())
+            })
+            .filter(|path| should_mirror(path))
+            .filter(|path| {
+                !fence
+                    .suppressed
+                    .contains(&path.to_string_lossy().to_ascii_lowercase())
+            })
+            .collect();
+        let entry_set: HashSet<String> = entries
+            .iter()
+            .map(|p| p.to_string_lossy().to_ascii_lowercase())
+            .collect();
+        let added_paths = entries
+            .into_iter()
+            .filter(|path| {
+                !fence
+                    .existing
+                    .contains(&path.to_string_lossy().to_ascii_lowercase())
+            })
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect();
+        let removed_ids = fence
+            .mirrored_members
+            .into_iter()
+            .filter(|(_, lower)| !entry_set.contains(lower))
+            .map(|(id, _)| id)
+            .collect();
+        fences.push(sylva_core::sync::FenceSyncDiff {
+            fence_id: fence.fence_id,
+            expected_storage: fence.expected_storage,
+            added_paths,
+            removed_ids,
+            root_available: true,
+        });
+    }
+    sylva_core::sync::SyncDiff { invalid, fences }
+}
 /// 双向同步总入口：收集项失效标记 + 链接栅栏文件夹镜像。
 /// 返回是否有任何项被增/删（调用方据此持久化；重绘由事件尾部统一完成）。
 pub(crate) fn reconcile_fences(rt: &mut Runtime) -> bool {
@@ -380,29 +551,112 @@ fn mirror_linked_fence(rt: &mut Runtime, idx: usize) -> bool {
             changed = true;
         }
     }
-    // 栅栏 → 文件夹：路径在该目录下但文件已不存在 → 标记失效引用（不删引用）。
-    let ids: Vec<String> = rt
-        .desk
-        .fences
-        .get(idx)
-        .map(|f| f.icon_ids.clone())
-        .unwrap_or_default();
-    for id in ids {
-        let Some(p) = rt.desk.icons.get(&id).and_then(|ic| ic.path.clone()) else {
-            continue;
-        };
-        if !path_under_roots(&roots, &p) {
-            continue;
+    // 栅栏 → 文件夹：只读镜像中已从目录消失的文件必须移除成员，避免永久僵尸项；
+    // 若同一 id 仍被其他普通栅栏引用，保留 desk.icons 并由失效校验降级显示。
+    let mut vanished = Vec::new();
+    if let Some(f) = rt.desk.fences.get(idx) {
+        for id in &f.icon_ids {
+            let Some(p) = rt.desk.icons.get(id).and_then(|ic| ic.path.clone()) else {
+                continue;
+            };
+            if path_under_roots(&roots, &p) && !entry_set.contains(&p.to_ascii_lowercase()) {
+                vanished.push(id.clone());
+            }
         }
-        if !Path::new(&p).exists()
-            && let Some(ic) = rt.desk.icons.get_mut(&id)
-            && !ic.invalid
-        {
-            ic.invalid = true;
-            changed = true;
+    }
+    if !vanished.is_empty() {
+        if let Some(f) = rt.desk.fences.get_mut(idx) {
+            f.icon_ids.retain(|id| !vanished.contains(id));
+        }
+        prune_unreferenced_icons(rt, &vanished);
+        changed = true;
+    }
+    // 桌面收件箱：按开关同步「此电脑 / 回收站」系统虚拟项（不写入磁盘，不走目录枚举）。
+    if fence.kind == FenceKind::DesktopInbox {
+        let sys_uris = [
+            sylva_shell::items::SHELL_THIS_PC,
+            sylva_shell::items::SHELL_RECYCLE_BIN,
+        ];
+        if rt.desk.settings.show_system_icons {
+            for uri in sys_uris {
+                let id_lower = uri.to_ascii_lowercase();
+                let present =
+                    rt.desk.fences.get(idx).is_some_and(|f| {
+                        f.icon_ids.iter().any(|x| x.eq_ignore_ascii_case(&id_lower))
+                    });
+                if !present && register_fence_item(rt, idx, uri) {
+                    changed = true;
+                }
+            }
+            // 将「此电脑」「回收站」固定置顶在收件箱最开头（索引 0、1），与 Windows 桌面习惯一致。
+            if let Some(f) = rt.desk.fences.get_mut(idx) {
+                let mut pinned = Vec::with_capacity(2);
+                for uri in sys_uris {
+                    if let Some(pos) = f.icon_ids.iter().position(|x| x.eq_ignore_ascii_case(uri)) {
+                        pinned.push(f.icon_ids[pos].clone());
+                    }
+                }
+                if !pinned.is_empty() && !f.icon_ids.starts_with(&pinned) {
+                    let mut rest: Vec<String> = f
+                        .icon_ids
+                        .iter()
+                        .filter(|id| !pinned.iter().any(|p| p.eq_ignore_ascii_case(id)))
+                        .cloned()
+                        .collect();
+                    let mut ordered = pinned;
+                    ordered.append(&mut rest);
+                    f.icon_ids = ordered;
+                    changed = true;
+                }
+            }
+        } else {
+            let mut removed_sys = Vec::new();
+            if let Some(f) = rt.desk.fences.get_mut(idx) {
+                f.icon_ids.retain(|id| {
+                    let is_sys = sys_uris.iter().any(|u| id.eq_ignore_ascii_case(u));
+                    if is_sys {
+                        removed_sys.push(id.clone());
+                    }
+                    !is_sys
+                });
+            }
+            if !removed_sys.is_empty() {
+                prune_unreferenced_icons(rt, &removed_sys);
+                changed = true;
+            }
         }
     }
     changed
+}
+
+/// 清理已不被任何栅栏引用的图标元数据与运行时条目（不触碰存活图标的 bitmap_id）。
+pub(crate) fn prune_unreferenced_icons(rt: &mut Runtime, candidate_ids: &[String]) {
+    let mut pruned = false;
+    for id in candidate_ids {
+        let still_used = rt
+            .desk
+            .fences
+            .iter()
+            .any(|f| f.icon_ids.iter().any(|x| x == id));
+        if still_used {
+            continue;
+        }
+        rt.desk.icons.remove(id);
+        rt.desk.free_icons.retain(|x| x != id);
+        rt.bitmap_ids.remove(id);
+        if let Some(i) = rt.items.iter().position(|it| it.id == *id) {
+            rt.items.remove(i);
+            pruned = true;
+        }
+    }
+    if pruned {
+        rt.item_index = rt
+            .items
+            .iter()
+            .enumerate()
+            .map(|(i, it)| (it.id.clone(), i))
+            .collect();
+    }
 }
 
 /// 该路径是否应在栅栏镜像中显示：跳过隐藏/系统文件（与资源管理器默认一致，
@@ -431,16 +685,6 @@ pub(crate) fn path_within(root: &Path, path: &Path) -> bool {
         .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
         .collect();
     comps.len() > root_c.len() && root_c.iter().zip(comps.iter()).all(|(a, b)| a == b)
-}
-
-/// 路径是否位于某个栅栏的链接存储文件夹内（「移出栅栏 = 删除文件」判定用）。
-pub(crate) fn is_linked_path(rt: &Runtime, path: &str) -> bool {
-    let p = Path::new(path);
-    rt.desk.fences.iter().any(|f| {
-        fence_mirror_roots(rt, f)
-            .iter()
-            .any(|root| path_within(root, p))
-    })
 }
 
 /// 把一个图标从 Sylva 模型中整体移除（仅删引用，绝不碰磁盘文件）。
@@ -518,6 +762,35 @@ mod tests {
         assert!(!path_within(Path::new(r"C:\lib\a"), Path::new(r"C:\lib")));
     }
 
+    #[test]
+    fn sync_diff_reports_new_file_and_invalid_ref() {
+        let dir = std::env::temp_dir().join(format!("sylva-sync-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("new.txt");
+        std::fs::write(&file, b"x").unwrap();
+        let missing = dir.join("missing.txt").to_string_lossy().into_owned();
+        let snapshot = SyncSnapshot {
+            invalid: vec![("id-a".into(), missing)],
+            fences: vec![SyncFenceSnapshot {
+                fence_id: 7,
+                expected_storage: Some(dir.to_string_lossy().into_owned()),
+                roots: vec![dir.clone()],
+                suppressed: HashSet::new(),
+                existing: HashSet::new(),
+                mirrored_members: Vec::new(),
+            }],
+        };
+        let diff = compute_sync_diff(snapshot);
+        assert!(
+            diff.invalid
+                .iter()
+                .any(|(id, invalid)| id == "id-a" && *invalid)
+        );
+        let fence = diff.fences.iter().find(|f| f.fence_id == 7).unwrap();
+        assert!(fence.added_paths.iter().any(|p| p.ends_with("new.txt")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     #[test]
     fn path_within_empty_root_is_never_within() {
         assert!(!path_within(Path::new(""), Path::new(r"C:\x\y.txt")));

@@ -36,6 +36,7 @@ const K_CONSOLE_SIZE: &str = "console_size";
 const K_PLUGINS: &str = "plugins";
 const K_DESKTOP_MODE: &str = "desktop_mode";
 const K_UNDO: &str = "undo";
+const K_MONITOR_LAYOUTS: &str = "monitor_layouts";
 
 const ALL_KEYS: &[&str] = &[
     K_SCHEMA,
@@ -119,21 +120,50 @@ impl DeskStore for RedbStore {
             read(key)?.ok_or_else(|| CoreError::Storage(format!("redb 缺少键: {key}")))
         };
 
+        let decode_or = |key: &str| -> Result<Option<Vec<u8>>, CoreError> { read(key) };
+
         let desk = Desk {
             version: serde_json::from_slice(&decode(K_VERSION)?)?,
             settings: serde_json::from_slice(&decode(K_SETTINGS)?)?,
             fences: serde_json::from_slice(&decode(K_FENCES)?)?,
-            free_icons: serde_json::from_slice(&decode(K_FREE_ICONS)?)?,
+            free_icons: decode_or(K_FREE_ICONS)?
+                .map(|b| serde_json::from_slice(&b))
+                .transpose()?
+                .unwrap_or_default(),
             icons: serde_json::from_slice(&decode(K_ICONS)?)?,
-            todos: serde_json::from_slice(&decode(K_TODOS)?)?,
-            next_todo_id: serde_json::from_slice(&decode(K_NEXT_TODO)?)?,
-            console_open: serde_json::from_slice(&decode(K_CONSOLE_OPEN)?)?,
-            console_pos: serde_json::from_slice(&decode(K_CONSOLE_POS)?)?,
-            console_size: serde_json::from_slice(&decode(K_CONSOLE_SIZE)?)?,
-            plugins: serde_json::from_slice(&decode(K_PLUGINS)?)?,
-            desktop_mode: serde_json::from_slice(&decode(K_DESKTOP_MODE)?)?,
-            // 旧 schema 1 没有 undo 键：缺省为空队列，不阻断升级。
-            undo: read(K_UNDO)?
+            todos: decode_or(K_TODOS)?
+                .map(|b| serde_json::from_slice(&b))
+                .transpose()?
+                .unwrap_or_default(),
+            next_todo_id: decode_or(K_NEXT_TODO)?
+                .map(|b| serde_json::from_slice(&b))
+                .transpose()?
+                .unwrap_or(1),
+            console_open: decode_or(K_CONSOLE_OPEN)?
+                .map(|b| serde_json::from_slice(&b))
+                .transpose()?
+                .unwrap_or(false),
+            console_pos: decode_or(K_CONSOLE_POS)?
+                .map(|b| serde_json::from_slice(&b))
+                .transpose()?
+                .unwrap_or(None),
+            console_size: decode_or(K_CONSOLE_SIZE)?
+                .map(|b| serde_json::from_slice(&b))
+                .transpose()?
+                .unwrap_or(None),
+            plugins: decode_or(K_PLUGINS)?
+                .map(|b| serde_json::from_slice(&b))
+                .transpose()?
+                .unwrap_or_default(),
+            desktop_mode: decode_or(K_DESKTOP_MODE)?
+                .map(|b| serde_json::from_slice(&b))
+                .transpose()?
+                .unwrap_or(false),
+            undo: decode_or(K_UNDO)?
+                .map(|bytes| serde_json::from_slice(&bytes))
+                .transpose()?
+                .unwrap_or_default(),
+            monitor_layouts: decode_or(K_MONITOR_LAYOUTS)?
                 .map(|bytes| serde_json::from_slice(&bytes))
                 .transpose()?
                 .unwrap_or_default(),
@@ -157,6 +187,10 @@ impl DeskStore for RedbStore {
             (K_PLUGINS, serde_json::to_vec(&desk.plugins)?),
             (K_DESKTOP_MODE, serde_json::to_vec(&desk.desktop_mode)?),
             (K_UNDO, serde_json::to_vec(&desk.undo)?),
+            (
+                K_MONITOR_LAYOUTS,
+                serde_json::to_vec(&desk.monitor_layouts)?,
+            ),
         ];
 
         let txn = self

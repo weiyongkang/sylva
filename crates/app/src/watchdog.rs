@@ -120,6 +120,22 @@ pub(crate) fn event_name(kind: u32) -> &'static str {
         41 => "SidebarReorderEnd",
         42 => "SelectEnd",
         43 => "EditCaret",
+        44 => "ToastAction",
+        45 => "ToastExpired",
+        46 => "DesktopChanged",
+        47 => "SyncDiff",
+        48 => "DragLeave",
+        49 => "QuickHideToggle",
+        50 => "SystemShutdown",
+        51 => "GridReorderDrag",
+        52 => "GridReorderEnd",
+        53 => "OverflowClicked",
+        54 => "SystemThemeChanged",
+        55 => "Ime",
+        56 => "DesktopDoubleClick",
+        57 => "SearchToggle",
+        58 => "PeekTimer",
+        59 => "SearchResult",
         _ => "?",
     }
 }
@@ -171,7 +187,26 @@ pub(crate) fn code(ev: &sylva_render::OverlayEvent) -> u32 {
         E::SidebarReorderEnd { .. } => 41,
         E::SelectEnd => 42,
         E::EditCaret { .. } => 43,
-        _ => 0,
+        E::ToastAction => 44,
+        E::ToastExpired => 45,
+        E::DesktopChanged => 46,
+        E::SyncDiff(_) => 47,
+        E::DragLeave | E::IconClassifyCancel => 48,
+        E::QuickHideToggle => 49,
+        E::SystemShutdown => 50,
+        E::GridReorderDrag { .. } => 51,
+        E::GridReorderEnd { .. } => 52,
+        E::OverflowClicked { .. } => 53,
+        E::SystemThemeChanged => 54,
+        E::DesktopDoubleClick => 56,
+        E::SearchToggle => 57,
+        E::PeekTimer => 58,
+        E::SearchResultClick { .. } | E::SearchResultHover { .. } => 59,
+        E::ImeStart
+        | E::ImeCompose { .. }
+        | E::ImeResult { .. }
+        | E::ImeEnd
+        | E::OverlayFocusLost => 55,
     }
 }
 
@@ -187,10 +222,10 @@ pub(crate) fn init(data_dir: &Path) {
         .spawn(watchdog_loop);
 }
 
-/// 记录当前阶段（UI 线程调用，极轻：两次原子写）。
+/// 记录当前阶段（先写时间戳、后用 Release 写阶段，防止后台线程把新阶段与旧空闲时间戳配对误报）。
 pub(crate) fn phase(p: u32) {
-    PHASE.store(p, Ordering::Relaxed);
     STAMP.store(elapsed_ms(), Ordering::Relaxed);
+    PHASE.store(p, Ordering::Release);
 }
 
 /// 回到空闲：消息循环等待下一条消息，不算卡顿。
@@ -212,31 +247,35 @@ fn watchdog_loop() {
     let mut last_report = 0u64;
     let mut last_frames = 0u64;
     let mut last_storm = 0u64;
+    let mut high_fps_streak = 0u32;
     loop {
         std::thread::sleep(Duration::from_millis(1000));
-        // —— 重绘风暴：每秒几十帧说明有动画/事件在自激，UI 会被拖到无响应 ——
+        // —— 重绘风暴：仅在非主动拖动/动画事件下连续 2 秒 ≥ 45 fps 才判定自激风暴 ——
         let frames = FRAMES.load(Ordering::Relaxed);
         let now_ms = elapsed_ms();
-        if now_ms.saturating_sub(last_storm) >= 5000 {
-            let fps = frames.saturating_sub(last_frames);
-            if fps >= 25 {
-                last_storm = now_ms;
-                let ev = EVENT.load(Ordering::Relaxed);
-                let line = format!("[{now_ms}ms] STORM fps={fps} event={}\n", event_name(ev));
-                if let Some(Some(path)) = LOG.get()
-                    && let Ok(mut f) = std::fs::OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open(path)
-                {
-                    let _ = f.write_all(line.as_bytes());
-                    let _ = f.flush();
-                }
+        let fps = frames.saturating_sub(last_frames);
+        last_frames = frames;
+        let ev = EVENT.load(Ordering::Relaxed);
+        let interactive_drag = matches!(ev, 1 | 2 | 8 | 10 | 22 | 23 | 26 | 31 | 40 | 51);
+        if fps >= 45 && !interactive_drag {
+            high_fps_streak += 1;
+        } else {
+            high_fps_streak = 0;
+        }
+        if high_fps_streak >= 2 && now_ms.saturating_sub(last_storm) >= 5000 {
+            last_storm = now_ms;
+            let line = format!("[{now_ms}ms] STORM fps={fps} event={}\n", event_name(ev));
+            if let Some(Some(path)) = LOG.get()
+                && let Ok(mut f) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+            {
+                let _ = f.write_all(line.as_bytes());
+                let _ = f.flush();
             }
         }
-        last_frames = frames;
-        let p = PHASE.load(Ordering::Relaxed);
-        // IDLE：消息循环等待中；MODAL：Shell 菜单/系统对话框，用户不操作本就会停住。
+        let p = PHASE.load(Ordering::Acquire);
         if p == IDLE || p == MODAL {
             continue;
         }
@@ -246,12 +285,10 @@ fn watchdog_loop() {
         if stalled < STALL_MS {
             continue;
         }
-        // 每 5s 报一次，避免日志被刷屏
         if now.saturating_sub(last_report) < 5000 {
             continue;
         }
         last_report = now;
-        let ev = EVENT.load(Ordering::Relaxed);
         let line = format!(
             "[{now}ms] STALL {:.1}s phase={} event={}\n",
             stalled as f64 / 1000.0,

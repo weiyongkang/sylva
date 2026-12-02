@@ -47,7 +47,53 @@ pub(crate) fn list_auto_width(rt: &Runtime, fence: usize) -> f32 {
     let fixed = (LIST_TYPE_W + LIST_MOD_W + LIST_SIZE_W + LIST_COL_GAP * 3.0) * s;
     let base =
         f.appearance.padding * s * 2.0 + LIST_ICON_SIZE * s + rt.theme.list_label_gap + max_w;
-    (base + fixed).max(420.0 * s)
+    let wa = work_area_rect(rt.origin.0, rt.origin.1, rt.vw, rt.vh);
+    let max_allowed = (wa.w - 2.0 * rt.desk.settings.desktop_inset * s).max(260.0 * s);
+    (base + fixed).clamp(420.0 * s, max_allowed)
+}
+
+/// 网格布局下建议的栅栏宽度（纯计算，便于单测）：
+/// - 若用户显式设定了固定列数 `grid_cols > 0`，按设定列数 × 单元格宽 + 左右内边距；
+/// - 否则按可见项目数自动选取均衡列数（空栏 4 列，少项 2~4 列，多项最多 5 列），并限制在工作区宽度内。
+pub(crate) fn grid_auto_width_for(
+    cell: sylva_core::model::CellSize,
+    show_labels: bool,
+    padding: f32,
+    grid_cols: u32,
+    visible_count: usize,
+    scale: f32,
+    max_w: f32,
+) -> f32 {
+    let m = sylva_core::layout::cell_metrics(cell, show_labels, scale);
+    let pad = padding * scale;
+    let cols = if grid_cols > 0 {
+        grid_cols as f32
+    } else if visible_count == 0 {
+        4.0
+    } else {
+        (visible_count as f32).sqrt().ceil().clamp(2.0, 5.0)
+    };
+    let ideal = cols * m.cell_w + 2.0 * pad;
+    let min_w = m.cell_w + 2.0 * pad;
+    ideal.clamp(min_w, max_w.max(min_w))
+}
+
+/// 网格布局下建议的栅栏宽度（切回网格时动态收放，避免沿用列表过宽或侧边栏过窄尺寸）。
+pub(crate) fn grid_auto_width(rt: &Runtime, fence: usize) -> f32 {
+    let f = &rt.desk.fences[fence];
+    let s = rt.theme.scale;
+    let wa = work_area_rect(rt.origin.0, rt.origin.1, rt.vw, rt.vh);
+    let max_w = (wa.w - 2.0 * rt.desk.settings.desktop_inset * s).max(220.0 * s);
+    let visible = rt.desk.visible_icon_indices(fence).len();
+    grid_auto_width_for(
+        f.appearance.cell,
+        f.appearance.show_labels,
+        f.appearance.padding,
+        f.appearance.grid_cols,
+        visible,
+        s,
+        max_w,
+    )
 }
 
 /// 粗略估算标签文本宽度（CJK 按字号宽，ASCII 按 0.62 倍宽）。
@@ -205,60 +251,16 @@ pub(crate) fn build_scene(rt: &mut Runtime, now: Instant) -> Scene {
     if rt.quick_hide {
         return Scene::new(rt.vw, rt.vh);
     }
-    let alpha = fence_alpha(rt, now);
-    let mut scene = Scene::new(rt.vw, rt.vh);
-    // 拖动排序：用当前帧的实际渲染位置重排图标（后处理，避免坐标系问题）
-    if let Some((fence_idx, icon_idx, mx, my)) = rt.sidebar_reorder
-        && let Some(sf) = scene.fences.get_mut(fence_idx)
-    {
-        let n = sf.icons.len();
-        if n > 1 && icon_idx < n {
-            let is_vert = rt.desk.fences[fence_idx].appearance.sidebar_pos != SidebarPosition::Top;
-            // 找光标最接近的非拖动图标
-            let mut insert_at = n - 1;
-            let mut best_dist = f32::MAX;
-            for (k, ic) in sf.icons.iter().enumerate() {
-                if k == icon_idx {
-                    continue;
-                }
-                let cx = ic.x + ic.size / 2.0;
-                let cy = ic.y + ic.size / 2.0;
-                let (dist, cursor, center) = if is_vert {
-                    ((my - cy).abs(), my, cy)
-                } else {
-                    ((mx - cx).abs(), mx, cx)
-                };
-                if dist < best_dist {
-                    best_dist = dist;
-                    insert_at = if cursor < center { k } else { k + 1 };
-                }
-            }
-            let insert_at = insert_at.min(n - 1);
-            // 重排图标向量
-            let dragged = sf.icons.remove(icon_idx);
-            let adj_insert = if insert_at > icon_idx {
-                insert_at - 1
-            } else {
-                insert_at
-            };
-            sf.icons.insert(adj_insert, dragged);
-            // 更新 icon_ids 顺序（与 icons 向量同步）
-            if let Some(f) = rt.desk.fences.get_mut(fence_idx) {
-                let id = f.icon_ids.remove(icon_idx);
-                f.icon_ids.insert(adj_insert, id);
-            }
-            // 被拖图标跟随光标
-            if let Some(ic) = sf.icons.get_mut(adj_insert) {
-                ic.x = if is_vert { ic.x } else { mx - ic.size / 2.0 };
-                ic.y = if is_vert { my - ic.size / 2.0 } else { ic.y };
-            }
-            sf.reorder_drag = Some(ReorderDrag {
-                icon_idx: adj_insert,
-                cursor_x: mx,
-                cursor_y: my,
-            });
+    // toast 到期兜底：即使 `ToastExpired` 被模态菜单丢弃，下一次重绘也会清掉。
+    if rt.toast.as_ref().is_some_and(|t| t.until <= Instant::now()) {
+        rt.toast = None;
+        unsafe {
+            (*rt.overlay_ptr).set_toast_timer(false);
         }
     }
+    let alpha = fence_alpha(rt, now);
+    let mut scene = Scene::new(rt.vw, rt.vh);
+    rt.sync_layout_h_len();
     for i in 0..rt.desk.fences.len() {
         // 视觉矩形：拖拽/缩放补间期间用插值（模型已是目标值，场景跟随动画）
         let mut f = rt.desk.fences[i].clone();
@@ -274,7 +276,8 @@ pub(crate) fn build_scene(rt: &mut Runtime, now: Instant) -> Scene {
         // 超过工作区。这里按工作区重新钉一次高度，保证内容超出时 scroll_max > 0，
         // 滚轮才有可滚动范围（侧边栏「不能滚动」故障根因之一）。
         if f.appearance.layout == FenceLayout::Sidebar {
-            let wa = work_area_rect(rt.origin.0, rt.origin.1, rt.vw, rt.vh);
+            // 多显示器支持：按该侧边栏所在显示器的真实工作区计算，不强制拉回主屏。
+            let wa = crate::monitor_work_area(rt, &f.bounds);
             let horizontal = f.appearance.sidebar_pos == SidebarPosition::Top;
             let overflow = f.bounds.h <= 0.5
                 || f.bounds.h > wa.h + 0.5
@@ -285,7 +288,8 @@ pub(crate) fn build_scene(rt: &mut Runtime, now: Instant) -> Scene {
                 rt.desk.fences[i].bounds = f.bounds;
             }
         }
-        let mut sf = layout_fence(
+        // 全局搜索采用顶部下拉结果列表展示，不修改或过滤各栅栏内部显示。
+        let mut sf = layout_fence_with_opts(
             &rt.theme,
             &f,
             &rt.desk,
@@ -295,7 +299,24 @@ pub(crate) fn build_scene(rt: &mut Runtime, now: Instant) -> Scene {
             rt.select_band,
             i,
             rt.grid_peek == Some(i),
+            rt.peek_unfold == Some(i),
+            None,
         );
+        // 折叠/展开：目标布局已按新状态算好，这里插值视觉高度并同步裁剪高度，
+        // 避免高度瞬跳；图标布局仍按目标态，靠裁剪逐步揭示/收起。
+        if let Some(anim) = rt.fold_anim
+            && anim.fence == i
+        {
+            let now = Instant::now();
+            if let Some(p) = anim.progress(now) {
+                let target = sf.height;
+                let h = anim.from_h + (target - anim.from_h) * ease_out_cubic(p);
+                let list_header = sf.list_cols.map(|c| c.header_h).unwrap_or(0.0);
+                sf.height = h.max(1.0);
+                sf.scroll_view =
+                    (sf.height - 2.0 * sf.padding - sf.header_h - list_header).max(0.0);
+            }
+        }
         // 正在重命名栅栏标题/图标时，隐藏原始文字避免与编辑框重叠（编辑框独立绘制）
         if let Some(edit) = &rt.edit {
             match edit.target {
@@ -304,7 +325,11 @@ pub(crate) fn build_scene(rt: &mut Runtime, now: Instant) -> Scene {
                     fence: ef,
                     icon: ei,
                 } if ef == i => {
-                    if let Some(ic) = sf.icons.get_mut(ei) {
+                    if let Some(ic) = sf
+                        .icons
+                        .iter_mut()
+                        .find(|ic| ic.overflow.is_none() && ic.source_idx == ei)
+                    {
                         ic.label.clear();
                     }
                 }
@@ -318,10 +343,22 @@ pub(crate) fn build_scene(rt: &mut Runtime, now: Instant) -> Scene {
         // 正在拖出的图标：原位降透明度（系统拖拽图像之外的源项反馈）。
         if let Some((drag_fence, drag_icon)) = rt.dragging_icon
             && drag_fence == i
-            && let Some(icon) = sf.icons.get_mut(drag_icon)
+            && let Some(icon) = sf
+                .icons
+                .iter_mut()
+                .find(|ic| ic.overflow.is_none() && ic.source_idx == drag_icon)
         {
             icon.dragging = true;
         }
+        // 只读镜像 / 空状态 / 滚动条 / 拖拽抬升的逐帧视觉状态。
+        sf.drop_hover = rt.drop_hover.map(|(fi, _)| fi) == Some(i);
+        sf.elevated = rt.active_drag_fence == Some(i);
+        sf.show_scrollbar = rt
+            .cursor
+            .map(|(cx, cy)| {
+                cx >= sf.x && cx <= sf.x + sf.width && cy >= sf.y && cy <= sf.y + sf.height
+            })
+            .unwrap_or(false);
         // OLE 拖放悬停高亮：目标栅栏描边换成强调色并加粗。
         if let Some((hover_fence, effect)) = rt.drop_hover
             && hover_fence == i
@@ -340,15 +377,24 @@ pub(crate) fn build_scene(rt: &mut Runtime, now: Instant) -> Scene {
             && i == rt
                 .selected_fence
                 .min(rt.desk.fences.len().saturating_sub(1));
-        // 桌面切换整体淡入淡出；用户隐藏的栅栏保持透明（内容/命中保留，可重新显示）。
-        sf.alpha = if f.appearance.hidden { 0.0 } else { alpha };
+        // 桌面切换整体淡入淡出 + 拖拽抬升 0.96 透明度（顺序不能颠倒，避免被覆盖）。
+        sf.alpha = if f.appearance.hidden {
+            0.0
+        } else if sf.elevated {
+            alpha * 0.96
+        } else {
+            alpha
+        };
         // 悬停放大：普通布局（网格/列表）在循环内做；侧边栏 Dock 放大
         // 依赖全部栅栏的真实几何，放到循环结束后统一处理（见 build_dock_magnify）。
         if !f.appearance.hidden
             && f.appearance.layout != FenceLayout::Sidebar
             && let Some((hf, hi)) = rt.hover
             && hf == i
-            && let Some(ic) = sf.icons.get_mut(hi)
+            && let Some(ic) = sf
+                .icons
+                .iter_mut()
+                .find(|ic| ic.overflow.is_none() && ic.source_idx == hi)
         {
             ic.scale = if f.appearance.hover_effect == HoverEffect::Scale {
                 icon_hover_scale(rt, hf, hi, now)
@@ -401,9 +447,13 @@ pub(crate) fn build_scene(rt: &mut Runtime, now: Instant) -> Scene {
         rt.detail_scroll_max = c.detail_scroll_max;
         rt.detail_scroll = rt.detail_scroll.clamp(0.0, rt.detail_scroll_max);
         rt.console_list_view = Some(c.fence_list_view);
+        rt.console_rename_rect = c.fence_detail.as_ref().map(|d| d.title_rect);
         rt.fence_scroll_max = c.fence_scroll_max;
         rt.fence_scroll = rt.fence_scroll.clamp(0.0, rt.fence_scroll_max);
         scene.console = Some(c);
+    } else {
+        rt.console_list_view = None;
+        rt.console_rename_rect = None;
     }
     // 拖动/缩放参考线与尺寸徽标：临时视觉，只在拖拽期间出现。
     scene.guides = rt.guides.clone();
@@ -420,6 +470,128 @@ pub(crate) fn build_scene(rt: &mut Runtime, now: Instant) -> Scene {
         composing: e.composing,
         comp: e.comp.clone(),
     });
+    // 底部撤销 toast：工作区底部居中，3s 自动消失（overlay 定时器负责清除）。
+    if let Some(t) = &rt.toast
+        && t.until > Instant::now()
+    {
+        let wa = work_area_rect(rt.origin.0, rt.origin.1, rt.vw, rt.vh);
+        let s = rt.theme.scale;
+        let action_w = match t.action {
+            ToastAction::Undo => 52.0 * s,
+            ToastAction::DismissOnboarding => 72.0 * s,
+            ToastAction::Info => 0.0,
+        };
+        let pad = 14.0 * s;
+        let text_w = estimate_text_width(&t.text, rt.theme.label.size);
+        let w = (text_w + action_w + pad * 3.0).min((wa.w - 32.0 * s).max(180.0 * s));
+        let h = 36.0 * s;
+        let x = wa.x + (wa.w - w) / 2.0;
+        let y = wa.y + wa.h - h - 24.0 * s;
+        let (action_label, action) = match t.action {
+            ToastAction::Undo => (
+                "撤销".to_string(),
+                Some(RectF {
+                    x: x + w - action_w - pad,
+                    y,
+                    w: action_w,
+                    h,
+                }),
+            ),
+            ToastAction::DismissOnboarding => (
+                "我知道了".to_string(),
+                Some(RectF {
+                    x: x + w - action_w - pad,
+                    y,
+                    w: action_w,
+                    h,
+                }),
+            ),
+            ToastAction::Info => (String::new(), None),
+        };
+        scene.toast = Some(SceneToast {
+            text: t.text.clone(),
+            action_label,
+            rect: RectF { x, y, w, h },
+            action,
+        });
+    }
+    // 顶部浮层全局搜索面板（Ctrl+F / 全局搜索热键唤起）：下方展示下拉匹配列表，不改动栅栏内容。
+    if let Some(q) = &rt.search_query {
+        let wa = work_area_rect(rt.origin.0, rt.origin.1, rt.vw, rt.vh);
+        let s = rt.theme.scale;
+        let w = (460.0 * s).min((wa.w - 32.0 * s).max(260.0 * s));
+        let input_h = 40.0 * s;
+        let x = wa.x + (wa.w - w) * 0.5;
+        let y = wa.y + 24.0 * s;
+        let full_q = format!("{q}{}", rt.search_comp);
+        let trimmed = full_q.trim();
+        let matches = collect_search_matches(rt, trimmed);
+        let match_count = matches.len();
+        let max_show = 8usize;
+        let row_h = 36.0 * s;
+        let pad_x = 6.0 * s;
+        let pad_y = 6.0 * s;
+        let mut results = Vec::new();
+        let sel_idx = if match_count > 0 {
+            rt.search_selected.min(match_count.min(max_show) - 1)
+        } else {
+            0
+        };
+        if !trimmed.is_empty() {
+            for (idx, &(fi, orig_i)) in matches.iter().take(max_show).enumerate() {
+                if let Some(f) = rt.desk.fences.get(fi)
+                    && let Some(id) = f.icon_ids.get(orig_i)
+                    && let Some(ic) = rt.desk.icons.get(id)
+                {
+                    let fence_title = f
+                        .title
+                        .clone()
+                        .unwrap_or_else(|| format!("栅栏 {}", fi + 1));
+                    let ry = y + input_h + pad_y + idx as f32 * row_h;
+                    results.push(sylva_render::SceneSearchResult {
+                        fence: fi,
+                        icon: orig_i,
+                        label: ic.display_name.clone(),
+                        fence_title,
+                        bitmap_id: rt.bitmap_ids.get(id).copied().unwrap_or(u64::MAX),
+                        rect: RectF {
+                            x: x + pad_x,
+                            y: ry,
+                            w: w - 2.0 * pad_x,
+                            h: row_h - 2.0 * s,
+                        },
+                        selected: idx == sel_idx,
+                        hovered: rt.search_hover == Some(idx),
+                    });
+                }
+            }
+        }
+        let panel_h = if trimmed.is_empty() {
+            input_h
+        } else if results.is_empty() {
+            input_h + 40.0 * s
+        } else {
+            input_h + pad_y * 2.0 + results.len() as f32 * row_h
+        };
+        scene.search_bar = Some(sylva_render::SceneSearchBar {
+            panel_rect: RectF {
+                x,
+                y,
+                w,
+                h: panel_h,
+            },
+            rect: RectF {
+                x,
+                y,
+                w,
+                h: input_h,
+            },
+            query: q.clone(),
+            comp: rt.search_comp.clone(),
+            match_count,
+            results,
+        });
+    }
     scene
 }
 
@@ -462,568 +634,18 @@ pub(crate) fn console_geometry(
     // 允许小幅过冲（展开回弹），1.12 上限避免面板瞬时过高
     let h = full_h * panel.clamp(0.0, 1.12);
     let (x, y) = match desk.console_pos {
-        Some(p) => (p.x, p.y),
+        Some(p) => (
+            p.x.clamp(0.0, (vw - w).max(0.0)),
+            p.y.clamp(0.0, (_vh - full_h).max(0.0)),
+        ),
         None => ((vw - w - margin).max(8.0 * s), margin.max(8.0 * s)),
     };
     RectF { x, y, w, h }
 }
 
-/// 构建控制中心面板场景（栅栏管理单页）。关闭后完全隐藏（无胶囊），
-/// 高度按 `anim.panel` 从 0 插值到完整面板。
+/// 构建控制中心面板场景（委托给 `console_ui` 流式卡片排版引擎）。
 pub(crate) fn build_console(rt: &Runtime, anim: &ConsoleAnim) -> SceneConsole {
-    let desk = &rt.desk;
-    let theme = &rt.theme;
-    let s = theme.scale;
-    let (screen_w, screen_h) = primary_screen_size();
-    let panel = console_geometry(
-        desk,
-        theme,
-        rt.vw,
-        rt.vh,
-        anim.panel,
-        rt.console_page,
-        screen_w,
-        screen_h,
-    );
-    let title_h = CONSOLE_TITLE_H * s;
-    let content_top = panel.y + title_h + 8.0 * s;
-    let nav_w = 168.0 * s;
-    let nav_x = panel.x + CONSOLE_PAD * s;
-    let row_h_f = CONSOLE_FENCE_ROW_H * s;
-    let content_x = nav_x + nav_w + 10.0 * s;
-    let content_w = (panel.x + panel.w - CONSOLE_PAD * s - content_x).max(220.0 * s);
-    let system_nav = RectF {
-        x: nav_x,
-        y: content_top,
-        w: nav_w,
-        h: row_h_f,
-    };
-    let list_top = content_top + row_h_f + 4.0 * s;
-    let fence_n = desk.fences.len();
-    // 列表**占满**「系统控制」行与「＋ 添加栅栏」按钮之间的剩余高度：
-    // 行数能放多少放多少，放不下的部分滚动（滚轮/右侧滚动条）。
-    let add_h = CONSOLE_ADD_BTN_H * s;
-    let list_bottom = panel.y + panel.h - CONSOLE_PAD * s - add_h - 8.0 * s;
-    let list_h = (list_bottom - list_top).max(row_h_f);
-    // 能完整显示的行数（用于滚动上限；半行不参与计数，滚到底时刚好对齐）
-    let visible_rows = ((list_h / row_h_f).floor() as usize).max(1);
-    let fence_shown = fence_n.min(visible_rows);
-    let fence_scroll_max = if fence_n > fence_shown {
-        (fence_n - fence_shown) as f32 * row_h_f
-    } else {
-        0.0
-    };
-    let fence_scroll = rt.fence_scroll.clamp(0.0, fence_scroll_max);
-    let fence_list_view = RectF {
-        x: nav_x,
-        y: list_top,
-        w: nav_w,
-        h: list_h,
-    };
-    // —— 标题栏：关闭 ——
-    let close = RectF {
-        x: panel.x + panel.w - CONSOLE_CLOSE_W * s - 8.0 * s,
-        y: panel.y + 8.0 * s,
-        w: CONSOLE_CLOSE_W * s,
-        h: CONSOLE_CLOSE_W * s,
-    };
-    let sel = rt.selected_fence.min(fence_n.saturating_sub(1));
-    let fence_rows: Vec<SceneFenceRow> = desk
-        .fences
-        .iter()
-        .enumerate()
-        .map(|(i, f)| SceneFenceRow {
-            rect: RectF {
-                x: nav_x,
-                y: list_top + i as f32 * row_h_f - fence_scroll,
-                w: nav_w,
-                h: row_h_f,
-            },
-            title: f.title.clone().unwrap_or_else(|| format!("栅栏 {}", i + 1)),
-            selected: i == sel,
-        })
-        .collect();
-    let mut detail_view = RectF::default();
-    let mut detail_scroll_max = 0.0;
-    let fence_detail = if fence_n > 0 {
-        let detail_btn_h = CONSOLE_ADD_BTN_H * s;
-        let view_bottom = panel.y + panel.h - CONSOLE_PAD * s - detail_btn_h - 8.0 * s;
-        let view_h = (view_bottom - content_top).max(120.0 * s);
-        detail_view = RectF {
-            x: content_x,
-            y: content_top,
-            w: content_w,
-            h: view_h,
-        };
-        detail_scroll_max = (CONSOLE_FENCE_DETAIL_H * s - view_h).max(0.0);
-        let detail_scroll = rt.detail_scroll.clamp(0.0, detail_scroll_max);
-        let d = RectF {
-            x: content_x,
-            y: content_top - detail_scroll,
-            w: content_w,
-            h: CONSOLE_FENCE_DETAIL_H * s,
-        };
-        let app = &desk.fences[sel].appearance;
-        let btn_h = 24.0 * s;
-        let label_w = 40.0 * s;
-        // 动态行号：根据当前布局/风格跳过不适用的行，避免留空白
-        let mut row = 0usize;
-        let row_y = |r: usize| d.y + 24.0 * s + r as f32 * 30.0 * s;
-        // 布局选择（始终显示）
-        let layout_grid = RectF {
-            x: d.x + label_w,
-            y: row_y(row),
-            w: 52.0 * s,
-            h: btn_h,
-        };
-        let layout_list = RectF {
-            x: layout_grid.x + layout_grid.w + 6.0 * s,
-            y: row_y(row),
-            w: 52.0 * s,
-            h: btn_h,
-        };
-        let layout_sidebar = RectF {
-            x: layout_list.x + layout_list.w + 6.0 * s,
-            y: row_y(row),
-            w: 52.0 * s,
-            h: btn_h,
-        };
-        row += 1;
-        // 图标大小（列表布局隐藏；网格/侧边栏显示）
-        let show_size = app.layout != FenceLayout::List;
-        let (size_s, size_m, size_l) = if show_size {
-            let sy = row_y(row);
-            let s_s = RectF {
-                x: d.x + label_w,
-                y: sy,
-                w: 40.0 * s,
-                h: btn_h,
-            };
-            let s_m = RectF {
-                x: s_s.x + s_s.w + 6.0 * s,
-                y: sy,
-                w: 40.0 * s,
-                h: btn_h,
-            };
-            let s_l = RectF {
-                x: s_m.x + s_m.w + 6.0 * s,
-                y: sy,
-                w: 40.0 * s,
-                h: btn_h,
-            };
-            row += 1;
-            (s_s, s_m, s_l)
-        } else {
-            (RectF::default(), RectF::default(), RectF::default())
-        };
-        // 背景风格（始终显示）
-        let style_glass = RectF {
-            x: d.x + label_w,
-            y: row_y(row),
-            w: 48.0 * s,
-            h: btn_h,
-        };
-        let style_outline = RectF {
-            x: style_glass.x + style_glass.w + 6.0 * s,
-            y: row_y(row),
-            w: 48.0 * s,
-            h: btn_h,
-        };
-        let style_filled = RectF {
-            x: style_outline.x + style_outline.w + 6.0 * s,
-            y: row_y(row),
-            w: 48.0 * s,
-            h: btn_h,
-        };
-        let style_blur = RectF {
-            x: style_filled.x + style_filled.w + 6.0 * s,
-            y: row_y(row),
-            w: 48.0 * s,
-            h: btn_h,
-        };
-        row += 1;
-        // 背景色调（模糊风格下隐藏——模糊无色调可调）
-        let show_tint = app.bg_style != FenceStyle::Blur;
-        let (tint_default, tints) = if show_tint {
-            let sw = 18.0 * s;
-            let gap = 6.0 * s;
-            let tint_y = row_y(row) + (btn_h - sw) / 2.0;
-            let td = RectF {
-                x: d.x + label_w,
-                y: tint_y,
-                w: sw,
-                h: sw,
-            };
-            let mut ts = Vec::with_capacity(TINT_PRESETS.len());
-            let mut x = td.x + sw + gap;
-            for _ in TINT_PRESETS {
-                ts.push(RectF {
-                    x,
-                    y: tint_y,
-                    w: sw,
-                    h: sw,
-                });
-                x += sw + gap;
-            }
-            row += 1;
-            (td, ts)
-        } else {
-            (RectF::default(), Vec::new())
-        };
-        // 「更改位置…」按钮（始终显示）
-        let storage_btn = RectF {
-            x: d.x + label_w,
-            y: row_y(row),
-            w: 120.0 * s,
-            h: btn_h,
-        };
-        row += 1;
-        // 侧边栏位置按钮（仅侧边栏布局有；网格/列表隐藏）
-        let show_sidebar_pos = app.layout == FenceLayout::Sidebar;
-        let (sidebar_left, sidebar_top, sidebar_right) = if show_sidebar_pos {
-            let sy = row_y(row);
-            let sl = RectF {
-                x: d.x + label_w,
-                y: sy,
-                w: 40.0 * s,
-                h: btn_h,
-            };
-            let st = RectF {
-                x: sl.x + sl.w + 6.0 * s,
-                y: sy,
-                w: 40.0 * s,
-                h: btn_h,
-            };
-            let sr = RectF {
-                x: st.x + st.w + 6.0 * s,
-                y: sy,
-                w: 40.0 * s,
-                h: btn_h,
-            };
-            (sl, st, sr)
-        } else {
-            (RectF::default(), RectF::default(), RectF::default())
-        };
-        if show_sidebar_pos {
-            row += 1;
-        }
-        // 显示开关：标题 / 图标名称
-        let title_toggle = RectF {
-            x: d.x + label_w,
-            y: row_y(row),
-            w: 64.0 * s,
-            h: btn_h,
-        };
-        let labels_toggle = RectF {
-            x: title_toggle.x + title_toggle.w + 6.0 * s,
-            y: row_y(row),
-            w: 64.0 * s,
-            h: btn_h,
-        };
-        row += 1;
-        // 溢出处理：九宫格折叠 / 换行滚动
-        let overflow_fold = RectF {
-            x: d.x + label_w,
-            y: row_y(row),
-            w: 64.0 * s,
-            h: btn_h,
-        };
-        let overflow_wrap = RectF {
-            x: overflow_fold.x + overflow_fold.w + 6.0 * s,
-            y: row_y(row),
-            w: 64.0 * s,
-            h: btn_h,
-        };
-        row += 1;
-        // 图标形状：方角 / 圆角 / 圆形
-        let shape_square = RectF {
-            x: d.x + label_w,
-            y: row_y(row),
-            w: 48.0 * s,
-            h: btn_h,
-        };
-        let shape_rounded = RectF {
-            x: shape_square.x + shape_square.w + 6.0 * s,
-            y: row_y(row),
-            w: 48.0 * s,
-            h: btn_h,
-        };
-        let shape_circle = RectF {
-            x: shape_rounded.x + shape_rounded.w + 6.0 * s,
-            y: row_y(row),
-            w: 48.0 * s,
-            h: btn_h,
-        };
-        row += 1;
-        // 悬停效果：关闭 / 高亮 / 放大
-        let hover_none = RectF {
-            x: d.x + label_w,
-            y: row_y(row),
-            w: 48.0 * s,
-            h: btn_h,
-        };
-        let hover_highlight = RectF {
-            x: hover_none.x + hover_none.w + 6.0 * s,
-            y: row_y(row),
-            w: 48.0 * s,
-            h: btn_h,
-        };
-        let hover_scale = RectF {
-            x: hover_highlight.x + hover_highlight.w + 6.0 * s,
-            y: row_y(row),
-            w: 48.0 * s,
-            h: btn_h,
-        };
-        row += 1;
-        // 栅栏显示开关
-        let visibility_toggle = RectF {
-            x: d.x + label_w,
-            y: row_y(row),
-            w: 82.0 * s,
-            h: btn_h,
-        };
-        row += 1;
-        // 网格选择器：8×8 个 32px 小格；点第 (col,row) 格 → 列/行数。
-        let (cols_minus, cols_plus, rows_minus, rows_plus, grid_picker, grid_picker_cell) =
-            if app.layout == FenceLayout::Grid {
-                let cell = 32.0 * s;
-                let picker = RectF {
-                    x: d.x + label_w,
-                    y: row_y(row),
-                    w: cell * 8.0,
-                    h: cell * 8.0,
-                };
-                (
-                    RectF::default(),
-                    RectF::default(),
-                    RectF::default(),
-                    RectF::default(),
-                    picker,
-                    cell,
-                )
-            } else {
-                (
-                    RectF::default(),
-                    RectF::default(),
-                    RectF::default(),
-                    RectF::default(),
-                    RectF::default(),
-                    0.0,
-                )
-            };
-        // 选择器占 8 个 32px 行；按 30px 行步进换算，避免覆盖下方控件。
-        row += 9;
-        // 背景透明度滑轨：整条 + 21 个点击分段（0..100%，5% 一步）
-        let track_w = (d.w - label_w - 56.0 * s).max(96.0 * s);
-        let track_y = row_y(row) + (btn_h - 8.0 * s) / 2.0;
-        let opacity_track = RectF {
-            x: d.x + label_w,
-            y: track_y,
-            w: track_w,
-            h: 8.0 * s,
-        };
-        let step_w = track_w / 20.0;
-        let opacity_steps: Vec<RectF> = (0..=20)
-            .map(|i| RectF {
-                x: opacity_track.x + i as f32 * step_w - step_w / 2.0,
-                y: row_y(row) - 4.0 * s,
-                w: step_w.max(2.0),
-                h: btn_h + 8.0 * s,
-            })
-            .collect();
-        row += 1;
-        // 自定义色调（打开系统颜色选择器）
-        let custom_color = RectF {
-            x: d.x + label_w,
-            y: row_y(row),
-            w: 92.0 * s,
-            h: btn_h,
-        };
-        let rename_btn = RectF {
-            x: d.x + d.w - 84.0 * s,
-            y: d.y,
-            w: 80.0 * s,
-            h: 22.0 * s,
-        };
-        Some(SceneFenceDetail {
-            rect: d,
-            title: desk.fences[sel]
-                .title
-                .clone()
-                .unwrap_or_else(|| format!("栅栏 {}", sel + 1)),
-            rename_btn,
-            layout: app.layout,
-            cell: app.cell,
-            style: app.bg_style,
-            tint: app.tint,
-            layout_grid,
-            layout_list,
-            layout_sidebar,
-            size_s,
-            size_m,
-            size_l,
-            style_glass,
-            style_outline,
-            style_filled,
-            style_blur,
-            tint_default,
-            tints,
-            storage_btn,
-            sidebar_pos: app.sidebar_pos,
-            sidebar_left,
-            sidebar_top,
-            sidebar_right,
-            show_title: app.show_title,
-            show_labels: app.show_labels,
-            title_toggle,
-            labels_toggle,
-            overflow: app.overflow,
-            overflow_fold,
-            overflow_wrap,
-            grid_cols: app.grid_cols,
-            grid_rows: app.grid_rows,
-            cols_minus,
-            cols_plus,
-            rows_minus,
-            rows_plus,
-            grid_picker,
-            grid_picker_cell,
-            fill_opacity: app.fill_opacity,
-            opacity_track,
-            opacity_steps,
-            icon_shape: app.icon_shape,
-            shape_square,
-            shape_rounded,
-            shape_circle,
-            hover_effect: app.hover_effect,
-            hover_none,
-            hover_highlight,
-            hover_scale,
-            hidden: app.hidden,
-            visibility_toggle,
-            custom_color,
-        })
-    } else {
-        None
-    };
-    // —— 左侧底部「添加栅栏」；右侧系统控制按钮 / 删除栅栏 ——
-    let btn_h = CONSOLE_ADD_BTN_H * s;
-    let btn_gap = 8.0 * s;
-    let bottom = panel.y + panel.h - CONSOLE_PAD * s - btn_h;
-    let add_fence = RectF {
-        x: nav_x,
-        y: bottom,
-        w: nav_w,
-        h: btn_h,
-    };
-    let remove_btn = if rt.console_page == ConsolePage::Fence {
-        RectF {
-            x: content_x + content_w - 112.0 * s,
-            y: bottom,
-            w: 112.0 * s,
-            h: btn_h,
-        }
-    } else {
-        RectF::default()
-    };
-    let sys_w = (content_w * 0.62).max(190.0 * s);
-    let system_desktop = RectF {
-        x: content_x,
-        y: content_top,
-        w: sys_w,
-        h: btn_h,
-    };
-    let system_quick_hide = RectF {
-        x: content_x,
-        y: system_desktop.y + btn_h + btn_gap,
-        w: sys_w,
-        h: btn_h,
-    };
-    let system_autostart = RectF {
-        x: content_x,
-        y: system_quick_hide.y + btn_h + btn_gap,
-        w: sys_w,
-        h: btn_h,
-    };
-    let system_overlap = RectF {
-        x: content_x,
-        y: system_autostart.y + btn_h + btn_gap,
-        w: sys_w,
-        h: btn_h,
-    };
-    let system_reset_size = RectF {
-        x: content_x,
-        y: system_overlap.y + btn_h + btn_gap,
-        w: sys_w,
-        h: btn_h,
-    };
-    // 通用常量行：间距 / 桌面留白（− / + 步进）
-    let setting_row = |k: f32| RectF {
-        x: content_x,
-        y: system_desktop.y + (btn_h + btn_gap) * k,
-        w: sys_w,
-        h: btn_h,
-    };
-    let system_gap_row = setting_row(5.0);
-    let system_inset_row = setting_row(6.0);
-    let small = 24.0 * s;
-    let step_btn = |row: RectF, right_offset: f32| RectF {
-        x: row.x + row.w - right_offset,
-        y: row.y + (btn_h - small) / 2.0,
-        w: small,
-        h: small,
-    };
-    let system_gap_minus = step_btn(system_gap_row, small * 2.0 + 8.0 * s);
-    let system_gap_plus = step_btn(system_gap_row, small);
-    let system_inset_minus = step_btn(system_inset_row, small * 2.0 + 8.0 * s);
-    let system_inset_plus = step_btn(system_inset_row, small);
-    let desktop_toggle = system_desktop;
-
-    SceneConsole {
-        system_nav,
-        system_desktop,
-        system_quick_hide,
-        system_autostart,
-        system_overlap,
-        system_reset_size,
-        system_gap_row,
-        system_gap_minus,
-        system_gap_plus,
-        system_inset_row,
-        system_inset_minus,
-        system_inset_plus,
-        fence_gap: desk.settings.fence_gap,
-        desktop_inset: desk.settings.desktop_inset,
-        page: rt.console_page,
-        selected_fence: sel,
-        x: panel.x,
-        y: panel.y,
-        width: panel.w,
-        height: panel.h,
-        title_h,
-        close,
-        desktop_toggle,
-        fence_rows,
-        fence_list_view,
-        fence_scroll,
-        fence_scroll_max,
-        fence_detail,
-        detail_view,
-        detail_scroll_max,
-        add_fence,
-        remove_btn,
-        fill_color: [0.062, 0.086, 0.133, 0.92],
-        border_color: [1.0, 1.0, 1.0, 0.18],
-        panel: anim.panel,
-        hover_zone: if anim.panel >= 0.5 {
-            rt.console_hover
-        } else {
-            None
-        },
-        desktop_mode: desk.desktop_mode,
-        autostart: desk.settings.autostart,
-        fence_overlap: desk.settings.allow_fence_overlap,
-    }
+    crate::console_ui::build_console(rt, anim)
 }
 
 /// 构建一个桌面小组件的场景（待办/便签卡片；位置尺寸 = DIP × scale）。
@@ -1047,6 +669,7 @@ pub(crate) const LIST_AUTO_ROWS: usize = 8;
 /// - 滚动：所有图标都在场景里（位置按 `scroll` 平移），绘制时用内容区裁剪，
 ///   命中模型跳过滚出可视区的项。返回的 `SceneFence.scroll` 已被钳制，
 ///   `build_scene` 据此回写 `desk.fences[i].scroll`。
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn layout_fence(
     theme: &Theme,
@@ -1057,14 +680,119 @@ pub(crate) fn layout_fence(
     selected: &[(usize, usize)],
     select_band: Option<(usize, RectF)>,
     fence_idx: usize,
+    expand_overflow: bool,
+) -> SceneFence {
+    layout_fence_with_opts(
+        theme,
+        fence,
+        desk,
+        bitmap_ids,
+        hover,
+        selected,
+        select_band,
+        fence_idx,
+        expand_overflow,
+        false,
+        None,
+    )
+}
+
+pub(crate) fn icon_matches_query(icon: &Icon, query_lower: &str) -> bool {
+    if icon.display_name.to_lowercase().contains(query_lower) {
+        return true;
+    }
+    if let Some(p) = icon.path.as_deref()
+        && let Some(fname) = std::path::Path::new(p).file_name()
+        && fname.to_string_lossy().to_lowercase().contains(query_lower)
+    {
+        return true;
+    }
+    false
+}
+
+/// 跨全部栅栏收集匹配 `query` 的图标 `(fence_idx, icon_idx)`：
+/// 优先前缀匹配，其次包含匹配，按 `ItemId` 去重（避免收件箱与普通栅栏的并存副本重复出现）。
+pub(crate) fn collect_search_matches(rt: &Runtime, query: &str) -> Vec<(usize, usize)> {
+    let ql = query.trim().to_lowercase();
+    if ql.is_empty() {
+        return Vec::new();
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut prefix_hits = Vec::new();
+    let mut sub_hits = Vec::new();
+    for (fi, f) in rt.desk.fences.iter().enumerate() {
+        for (orig_i, id) in f.icon_ids.iter().enumerate() {
+            let Some(ic) = rt.desk.icons.get(id) else {
+                continue;
+            };
+            if !icon_matches_query(ic, &ql) {
+                continue;
+            }
+            let dedup_key = ic
+                .path
+                .as_deref()
+                .map(|p| p.to_ascii_lowercase())
+                .unwrap_or_else(|| id.clone());
+            if !seen.insert(dedup_key) {
+                continue;
+            }
+            if ic.display_name.to_lowercase().starts_with(&ql) {
+                prefix_hits.push((fi, orig_i));
+            } else {
+                sub_hits.push((fi, orig_i));
+            }
+        }
+    }
+    prefix_hits.extend(sub_hits);
+    prefix_hits
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn layout_fence_with_opts(
+    theme: &Theme,
+    fence: &Fence,
+    desk: &Desk,
+    bitmap_ids: &HashMap<String, u64>,
+    hover: Option<(usize, usize)>,
+    selected: &[(usize, usize)],
+    select_band: Option<(usize, RectF)>,
+    fence_idx: usize,
     // 展开溢出格：true 时忽略容量、显示全部图标（点击九宫格缩略图后）。
     expand_overflow: bool,
+    // 悬停自动临时展开：true 时忽略 FenceState::Folded。
+    peek_unfolded: bool,
+    // 即时搜索过滤词（None = 不过滤）。
+    search_query: Option<&str>,
 ) -> SceneFence {
     let app = &fence.appearance;
     // 模型里的外观是 DIP 逻辑值（持久化，跨 DPI 稳定），布局时 × scale 变物理像素。
     let scale = theme.scale;
     let pad = app.padding * scale;
-    let n = fence.icon_ids.len();
+    // 桌面收件箱开启「隐藏其他栅栏已有项」时只投影未归类项，底层 icon_ids 不变。
+    let base_visible: Vec<usize> = if desk.fences.get(fence_idx).map(|f| f.id) == Some(fence.id) {
+        desk.visible_icon_indices(fence_idx)
+    } else {
+        (0..fence.icon_ids.len()).collect()
+    };
+    let hidden_classified_count = fence.icon_ids.len().saturating_sub(base_visible.len());
+    let query_lower = search_query.map(|q| q.trim().to_lowercase());
+    let search_active = query_lower.as_deref().is_some_and(|q| !q.is_empty());
+    let visible_indices: Vec<usize> =
+        if let Some(ql) = query_lower.as_deref().filter(|q| !q.is_empty()) {
+            base_visible
+                .into_iter()
+                .filter(|&orig_i| {
+                    fence
+                        .icon_ids
+                        .get(orig_i)
+                        .and_then(|id| desk.icons.get(id))
+                        .is_some_and(|ic| icon_matches_query(ic, ql))
+                })
+                .collect()
+        } else {
+            base_visible
+        };
+    let n = visible_indices.len();
     // 单元格度量：档位同时决定格宽、格高、图标与名称行（布局/绘制/编辑框共用）。
     let cell = sylva_core::layout::cell_metrics(app.cell, app.show_labels, scale);
     // 标题带 = 半格高（放得下标题字为下限）：既不白白占掉一整格，又与网格同节奏。
@@ -1079,13 +807,13 @@ pub(crate) fn layout_fence(
     };
     let content_left = fence.bounds.x + pad;
     let inner_w = (fence.bounds.w - 2.0 * pad).max(1.0);
-    // 折叠态：只留标题带，不放内容（高度 = 上下 padding + 一格）。
-    let folded = fence.state == FenceState::Folded && app.show_title;
+    // 折叠态：只留标题带，不放内容；悬停临时展开或正在搜索时展开内容。
+    let folded = fence.state == FenceState::Folded && app.show_title && !peek_unfolded;
 
-    // 预取名称 + 位图 + 详情列文本（布局与绘制共用）。
-    let rows: Vec<(String, u64, String, String, String)> = fence
-        .icon_ids
+    // 预取名称 + 位图 + 详情列文本（布局与绘制共用，按可见下标投影）。
+    let rows: Vec<(String, u64, String, String, String)> = visible_indices
         .iter()
+        .filter_map(|&orig_i| fence.icon_ids.get(orig_i))
         .map(|id| {
             let ic = desk.icons.get(id);
             let label = ic.map(|i| i.display_name.clone()).unwrap_or_default();
@@ -1103,11 +831,14 @@ pub(crate) fn layout_fence(
         })
         .collect();
 
-    let hover_icon = hover.filter(|&(fi, _)| fi == fence_idx).map(|(_, ii)| ii);
+    // hover / selected 持有的是真实 icon_ids 下标，映射回当前可见槽位下标供绘制高亮。
+    let hover_icon = hover
+        .filter(|&(fi, _)| fi == fence_idx)
+        .and_then(|(_, orig)| visible_indices.iter().position(|&v| v == orig));
     let selected: Vec<usize> = selected
         .iter()
         .filter(|&&(fi, _)| fi == fence_idx)
-        .map(|&(_, ii)| ii)
+        .filter_map(|&(_, orig)| visible_indices.iter().position(|&v| v == orig))
         .collect();
     let select_band = select_band
         .filter(|&(fi, _)| fi == fence_idx)
@@ -1225,6 +956,7 @@ pub(crate) fn layout_fence(
                             count: n - shown,
                             thumbs,
                         }),
+                        source_idx: usize::MAX,
                     });
                 }
                 (icons, scroll, scroll_max, view, None, cell_w, h)
@@ -1295,7 +1027,7 @@ pub(crate) fn layout_fence(
                         list_icon,
                     )
                 };
-                let list_cols = labels.then_some(cols);
+                let list_cols = (!folded && labels).then_some(cols);
                 (icons, scroll, scroll_max, view, list_cols, 0.0, h)
             }
             FenceLayout::Sidebar => {
@@ -1362,24 +1094,32 @@ pub(crate) fn layout_fence(
             }
         };
 
-    // 失效引用降级：图标仍占位、仍可右键移除，但绘制时降透明度（见 draw.rs）。
-    for (i, icon) in icons.iter_mut().enumerate() {
+    // 失效引用降级 + 回填真实 icon_ids 下标（跳过溢出九宫格）。
+    for (vis_i, icon) in icons.iter_mut().enumerate() {
+        if icon.overflow.is_some() {
+            icon.invalid = false;
+            icon.source_idx = usize::MAX;
+            continue;
+        }
+        let orig_i = visible_indices.get(vis_i).copied().unwrap_or(vis_i);
+        icon.source_idx = orig_i;
         icon.invalid = fence
             .icon_ids
-            .get(i)
+            .get(orig_i)
             .and_then(|id| desk.icons.get(id))
             .map(|ic| ic.invalid)
             .unwrap_or(false);
     }
 
-    // 背景填充按「背景风格」决定（玻璃 / 透明 / 颜色），与旧的透明度滑块无关：
-    // - 颜色（Filled）：不透明纯色，颜色 = 背景色调（未选时用默认背景色）；
-    // - 玻璃（Glass）：半透明玻璃底，默认底色并向「背景色调」靠拢 45%（保留暗底质感）；
-    // - 透明（Outline）：完全透明，只留圆角描边（fill_color = None，边框照常绘制）。
-    let bg = app.bg_color;
+    // 背景填充按「背景风格」决定（玻璃 / 透明 / 颜色 / 模糊），底色统一跟随当前深/浅主题：
+    // - 颜色（Filled）：纯色，颜色 = 背景色调（未选时用主题默认栅栏底色）；
+    // - 玻璃（Glass）：半透明玻璃底，主题底色向「背景色调」靠拢 45%；
+    // - 透明（Outline）：完全透明，只留圆角描边；
+    // - 模糊（Blur）：由合成器中独立的 BackdropBrush + GaussianBlurEffect 提供实时毛玻璃。
+    let bg = [theme.fence_bg.r, theme.fence_bg.g, theme.fence_bg.b];
     let tint_rgb = match app.tint {
         Some(t) => [t[0], t[1], t[2]],
-        None => [bg[0], bg[1], bg[2]],
+        None => bg,
     };
     let glass_rgb = match app.tint {
         Some(t) => [
@@ -1387,24 +1127,28 @@ pub(crate) fn layout_fence(
             bg[1] + (t[1] - bg[1]) * 0.45,
             bg[2] + (t[2] - bg[2]) * 0.45,
         ],
-        None => [bg[0], bg[1], bg[2]],
+        None => bg,
     };
     let fill_alpha = app.fill_opacity.clamp(0.0, 1.0);
+    let glass_base_a = if theme.is_light { 0.68 } else { 0.58 };
     let fill_color = match app.bg_style {
         FenceStyle::Filled => Some([tint_rgb[0], tint_rgb[1], tint_rgb[2], fill_alpha]),
-        FenceStyle::Glass => Some([glass_rgb[0], glass_rgb[1], glass_rgb[2], 0.55 * fill_alpha]),
+        FenceStyle::Glass => Some([
+            glass_rgb[0],
+            glass_rgb[1],
+            glass_rgb[2],
+            glass_base_a * fill_alpha,
+        ]),
         FenceStyle::Outline => None,
-        // 模糊：无实心填充，背景由合成器里独立的 GaussianBlurEffect 视觉提供
-        // （GPU 实时，BackdropBrush 采样窗口背后桌面），内容区透明透出。
         FenceStyle::Blur => None,
     };
-    // 圆角矩形边框跟随 Windows 主题（深色=白、浅色=黑），中粗固定宽度；
-    // 透明度保持清晰可见（暗色 42% / 浅色 45%）。
-    let border_color = if system_dark_mode() {
-        [1.0, 1.0, 1.0, 0.42]
-    } else {
-        [0.0, 0.0, 0.0, 0.45]
-    };
+    // 圆角矩形边框直接取当前 Theme（不再每帧查注册表）。
+    let border_color = [
+        theme.fence_border.r,
+        theme.fence_border.g,
+        theme.fence_border.b,
+        theme.fence_border.a,
+    ];
     let border_width = theme.fence_border_width.round().max(1.0);
 
     SceneFence {
@@ -1422,6 +1166,13 @@ pub(crate) fn layout_fence(
         icon_shape: app.icon_shape,
         hover_effect: app.hover_effect,
         hidden: app.hidden,
+        read_only: fence.kind.is_read_only(),
+        hidden_classified_count,
+        search_active,
+        folded,
+        drop_hover: false,
+        elevated: false,
+        show_scrollbar: false,
         console_selected: false,
         icons,
         layout: app.layout,
@@ -1542,6 +1293,7 @@ pub(crate) fn grid_icons(
             invalid: false,
             dragging: false,
             overflow: None,
+            source_idx: i,
         })
         .collect()
 }
@@ -1575,6 +1327,7 @@ pub(crate) fn list_icons(
             invalid: false,
             dragging: false,
             overflow: None,
+            source_idx: i,
         })
         .collect()
 }
@@ -1694,6 +1447,7 @@ pub(crate) fn sidebar_icons(
                 invalid: false,
                 dragging: false,
                 overflow: None,
+                source_idx: i,
             }
         })
         .collect()
@@ -1818,7 +1572,8 @@ pub(crate) fn build_dock_magnify(rt: &mut Runtime, scene_fences: &mut [SceneFenc
         sf.hover_icon = hovered;
         // 拖动排序期间抑制工具提示（避免反复出现/消失导致 surface 重建闪烁）
         if let Some(hi) = hovered {
-            rt.hover = Some((i, hi));
+            let model_idx = sf.icons.get(hi).map(|ic| ic.source_idx).unwrap_or(hi);
+            rt.hover = Some((i, model_idx));
             if rt.sidebar_reorder.is_none()
                 && let Some(icon) = sf.icons.get(hi)
             {
@@ -1936,7 +1691,7 @@ pub(crate) fn hit_model_from(theme: &Theme, scene: &Scene, desk: &Desk) -> HitMo
             accepts_drop: desk
                 .fences
                 .get(fi)
-                .map(|f| f.kind != FenceKind::FolderPortal)
+                .map(|f| !f.kind.is_read_only())
                 .unwrap_or(true),
         });
         // 可视区（列头之下）：滚出可视区的图标不参与命中，避免误点。
@@ -1968,158 +1723,25 @@ pub(crate) fn hit_model_from(theme: &Theme, scene: &Scene, desk: &Desk) -> HitMo
             icons.push(IconHit {
                 rect,
                 fence: fi,
-                icon: ii,
+                icon: if icon.overflow.is_some() {
+                    ii
+                } else {
+                    icon.source_idx
+                },
                 overflow: icon.overflow.is_some(),
             });
         }
     }
-    // 控制中心命中（与绘制几何同源）。关闭/淡出中（panel < 0.5）不接收点击；
-    // 展开面板：关闭 / 切换桌面 / 栅栏列表 / 详情控制 / 添加 / 移出。
+    // 控制中心命中（与绘制几何同源，且所有滚动区控件严格裁剪在对应可视视口内）。
     let mut console = None;
     if let Some(c) = &scene.console {
-        let mut zones = Vec::new();
         let body = RectF {
             x: c.x,
             y: c.y,
             w: c.width,
             h: c.height,
         };
-        if c.panel >= 0.5 {
-            zones.push((ConsoleZone::Close, c.close));
-            zones.push((ConsoleZone::NavSystem, c.system_nav));
-            zones.push((ConsoleZone::AddFence, c.add_fence));
-            for (i, r) in c.fence_rows.iter().enumerate() {
-                // 滚出导航可视区的行不参与命中
-                if r.rect.y + r.rect.h < c.fence_list_view.y
-                    || r.rect.y > c.fence_list_view.y + c.fence_list_view.h
-                {
-                    continue;
-                }
-                zones.push((ConsoleZone::FenceSelect(i), r.rect));
-            }
-            match c.page {
-                ConsolePage::System => {
-                    zones.push((ConsoleZone::DesktopToggle, c.system_desktop));
-                    zones.push((ConsoleZone::QuickHide, c.system_quick_hide));
-                    zones.push((ConsoleZone::ToggleAutostart, c.system_autostart));
-                    zones.push((ConsoleZone::ToggleFenceOverlap, c.system_overlap));
-                    zones.push((ConsoleZone::SettingGap(-1), c.system_gap_minus));
-                    zones.push((ConsoleZone::SettingGap(1), c.system_gap_plus));
-                    zones.push((ConsoleZone::SettingInset(-1), c.system_inset_minus));
-                    zones.push((ConsoleZone::SettingInset(1), c.system_inset_plus));
-                    zones.push((ConsoleZone::ResetConsoleSize, c.system_reset_size));
-                }
-                ConsolePage::Fence => {
-                    if let Some(d) = &c.fence_detail {
-                        zones.push((ConsoleZone::RenameFence, d.rename_btn));
-                        zones.push((ConsoleZone::ChangeStoragePath, d.storage_btn));
-                        zones.push((ConsoleZone::FenceLayout(FenceLayout::Grid), d.layout_grid));
-                        zones.push((ConsoleZone::FenceLayout(FenceLayout::List), d.layout_list));
-                        zones.push((
-                            ConsoleZone::FenceLayout(FenceLayout::Sidebar),
-                            d.layout_sidebar,
-                        ));
-                        zones.push((
-                            ConsoleZone::FenceSidebarPos(SidebarPosition::Left),
-                            d.sidebar_left,
-                        ));
-                        zones.push((
-                            ConsoleZone::FenceSidebarPos(SidebarPosition::Top),
-                            d.sidebar_top,
-                        ));
-                        zones.push((
-                            ConsoleZone::FenceSidebarPos(SidebarPosition::Right),
-                            d.sidebar_right,
-                        ));
-                        zones.push((
-                            ConsoleZone::FenceCellSize(sylva_core::model::CellSize::Small),
-                            d.size_s,
-                        ));
-                        zones.push((
-                            ConsoleZone::FenceCellSize(sylva_core::model::CellSize::Medium),
-                            d.size_m,
-                        ));
-                        zones.push((
-                            ConsoleZone::FenceCellSize(sylva_core::model::CellSize::Large),
-                            d.size_l,
-                        ));
-                        zones.push((ConsoleZone::FenceStyle(FenceStyle::Glass), d.style_glass));
-                        zones.push((
-                            ConsoleZone::FenceStyle(FenceStyle::Outline),
-                            d.style_outline,
-                        ));
-                        zones.push((ConsoleZone::FenceStyle(FenceStyle::Filled), d.style_filled));
-                        zones.push((ConsoleZone::FenceStyle(FenceStyle::Blur), d.style_blur));
-                        zones.push((ConsoleZone::FenceTint(None), d.tint_default));
-                        for (i, r) in d.tints.iter().enumerate() {
-                            if let Some((_, c)) = TINT_PRESETS.get(i) {
-                                zones.push((ConsoleZone::FenceTint(Some(*c)), *r));
-                            }
-                        }
-                        zones.push((ConsoleZone::FenceShowTitle(!d.show_title), d.title_toggle));
-                        zones.push((
-                            ConsoleZone::FenceShowLabels(!d.show_labels),
-                            d.labels_toggle,
-                        ));
-                        zones.push((
-                            ConsoleZone::FenceOverflow(sylva_core::model::OverflowMode::Fold),
-                            d.overflow_fold,
-                        ));
-                        zones.push((
-                            ConsoleZone::FenceOverflow(sylva_core::model::OverflowMode::Wrap),
-                            d.overflow_wrap,
-                        ));
-                        zones.push((
-                            ConsoleZone::FenceIconShape(sylva_core::model::IconShape::Square),
-                            d.shape_square,
-                        ));
-                        zones.push((
-                            ConsoleZone::FenceIconShape(sylva_core::model::IconShape::Rounded),
-                            d.shape_rounded,
-                        ));
-                        zones.push((
-                            ConsoleZone::FenceIconShape(sylva_core::model::IconShape::Circle),
-                            d.shape_circle,
-                        ));
-                        zones.push((
-                            ConsoleZone::FenceHoverEffect(sylva_core::model::HoverEffect::None),
-                            d.hover_none,
-                        ));
-                        zones.push((
-                            ConsoleZone::FenceHoverEffect(
-                                sylva_core::model::HoverEffect::Highlight,
-                            ),
-                            d.hover_highlight,
-                        ));
-                        zones.push((
-                            ConsoleZone::FenceHoverEffect(sylva_core::model::HoverEffect::Scale),
-                            d.hover_scale,
-                        ));
-                        zones.push((ConsoleZone::FenceHidden(!d.hidden), d.visibility_toggle));
-                        if d.grid_picker_cell > 0.0 {
-                            for row in 0..8u32 {
-                                for col in 0..8u32 {
-                                    zones.push((
-                                        ConsoleZone::GridPicker(col + 1, row + 1),
-                                        RectF {
-                                            x: d.grid_picker.x + col as f32 * d.grid_picker_cell,
-                                            y: d.grid_picker.y + row as f32 * d.grid_picker_cell,
-                                            w: d.grid_picker_cell,
-                                            h: d.grid_picker_cell,
-                                        },
-                                    ));
-                                }
-                            }
-                        }
-                        for (i, r) in d.opacity_steps.iter().enumerate() {
-                            zones.push((ConsoleZone::FenceOpacity(i as f32 / 20.0), *r));
-                        }
-                        zones.push((ConsoleZone::FenceCustomColor, d.custom_color));
-                    }
-                    zones.push((ConsoleZone::RemoveFence, c.remove_btn));
-                }
-            }
-        }
+        let zones = crate::console_ui::console_hit_zones(c);
         console = Some(ConsoleHit {
             rect: body,
             title: RectF {
@@ -2160,6 +1782,19 @@ pub(crate) fn hit_model_from(theme: &Theme, scene: &Scene, desk: &Desk) -> HitMo
         // 内联编辑框浮于栅栏之上：overlay 据此把框内点击路由到 EditCaret（定位光标）
         edit_rect: scene.edit.as_ref().map(|e| e.rect),
         guides,
+        toast: scene.toast.as_ref().map(|t| ToastHit {
+            rect: t.rect,
+            action: t.action,
+        }),
+        search: scene.search_bar.as_ref().map(|sb| sylva_render::SearchHit {
+            panel: sb.panel_rect,
+            rows: sb
+                .results
+                .iter()
+                .map(|r| (r.fence, r.icon, r.rect))
+                .collect(),
+        }),
+        lock_fences: desk.settings.lock_fences,
     }
 }
 
@@ -2252,6 +1887,28 @@ mod tests {
         );
         assert!((r.w - 640.0).abs() < 1.0, "width = {}", r.w);
         assert!((r.h - 360.0).abs() < 1.0, "height = {}", r.h);
+    }
+
+    #[test]
+    fn console_geometry_clamps_offscreen_position() {
+        let mut desk = Desk::new(AppSettings::default());
+        desk.console_pos = Some(Vec2 {
+            x: 3200.0,
+            y: 1800.0,
+        });
+        let theme = Theme::default();
+        let r = console_geometry(
+            &desk,
+            &theme,
+            1920.0,
+            1080.0,
+            1.0,
+            ConsolePage::System,
+            1920.0,
+            1080.0,
+        );
+        assert!(r.x >= 0.0 && r.x + r.w <= 1920.0, "x={} w={}", r.x, r.w);
+        assert!(r.y >= 0.0 && r.y + r.h <= 1080.0, "y={} h={}", r.y, r.h);
     }
 
     #[test]
@@ -2734,6 +2391,7 @@ mod tests {
             invalid: false,
             dragging: false,
             overflow: None,
+            source_idx: 0,
         }
     }
 
@@ -2779,5 +2437,24 @@ mod tests {
         assert!(s_at_center[0] > s_mid[0]);
         // 靠近中点时第二个图标开始被带起来
         assert!(s_mid[1] > 1.0);
+    }
+
+    #[test]
+    fn grid_auto_width_adapts_to_item_count_and_fixed_cols() {
+        use sylva_core::model::CellSize;
+        let w_empty = grid_auto_width_for(CellSize::Medium, true, 12.0, 0, 0, 1.0, 1600.0);
+        assert!((w_empty - (4.0 * 80.0 + 24.0)).abs() < 0.01);
+
+        let w_small = grid_auto_width_for(CellSize::Medium, true, 12.0, 0, 3, 1.0, 1600.0);
+        assert!((w_small - (2.0 * 80.0 + 24.0)).abs() < 0.01);
+
+        let w_many = grid_auto_width_for(CellSize::Medium, true, 12.0, 0, 30, 1.0, 1600.0);
+        assert!((w_many - (5.0 * 80.0 + 24.0)).abs() < 0.01);
+
+        let w_fixed = grid_auto_width_for(CellSize::Medium, true, 12.0, 3, 20, 1.0, 1600.0);
+        assert!((w_fixed - (3.0 * 80.0 + 24.0)).abs() < 0.01);
+
+        let w_clamped = grid_auto_width_for(CellSize::Large, true, 12.0, 8, 20, 1.0, 400.0);
+        assert!((w_clamped - 400.0).abs() < 0.01);
     }
 }

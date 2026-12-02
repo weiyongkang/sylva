@@ -45,23 +45,45 @@ impl Drop for DesktopItem {
     }
 }
 
+/// 系统虚拟桌面项解析路径：「此电脑」与「回收站」。
+pub const SHELL_THIS_PC: &str = "shell:::{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
+pub const SHELL_RECYCLE_BIN: &str = "shell:::{645FF040-5081-101B-9F08-00AA002F954E}";
+
+/// 是否为系统虚拟 Shell URI（如 `shell:::{...}`），不对应磁盘文件路径。
+pub fn is_virtual_shell_path(path: &str) -> bool {
+    path.to_ascii_lowercase().starts_with("shell:::")
+}
+
+/// 统一打开路径：普通文件/文件夹走 `ShellExecuteW` 默认动词；虚拟 Shell 项走 `explorer.exe shell:::{...}`。
+pub fn launch_path(path: &str) {
+    if is_virtual_shell_path(path) {
+        let exe = wide("explorer.exe");
+        let args = wide(path);
+        unsafe {
+            let _ = ShellExecuteW(
+                None,
+                None,
+                PCWSTR(exe.as_ptr()),
+                PCWSTR(args.as_ptr()),
+                None,
+                SW_SHOWNORMAL,
+            );
+        }
+        return;
+    }
+    let file = wide(path);
+    unsafe {
+        let _ = ShellExecuteW(None, None, PCWSTR(file.as_ptr()), None, None, SW_SHOWNORMAL);
+    }
+}
+
 impl DesktopItem {
     /// 用系统默认动作打开该项（等价于桌面双击）。虚拟项（无路径）跳过。
     pub fn launch(&self) {
         let Some(path) = self.path.as_deref() else {
             return;
         };
-        let file = wide(path);
-        unsafe {
-            let _ = ShellExecuteW(
-                None, // 无父窗口
-                None, // 默认动作（open）
-                PCWSTR(file.as_ptr()),
-                None,
-                None,
-                SW_SHOWNORMAL,
-            );
-        }
+        launch_path(path);
     }
 }
 
@@ -119,8 +141,28 @@ pub fn item_from_path(path: &str) -> windows::core::Result<DesktopItem> {
             E_ENUM_EMPTY,
         )));
     }
-    let display_name = display_name_from_path(path);
-    let kind = kind_from(0, false, Some(path), &display_name);
+    let display_name = if is_virtual_shell_path(path) {
+        unsafe { SHGetDesktopFolder() }
+            .ok()
+            .and_then(|desktop| display_name_of(&desktop, pidl))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                if path.eq_ignore_ascii_case(SHELL_THIS_PC) {
+                    "此电脑".to_string()
+                } else if path.eq_ignore_ascii_case(SHELL_RECYCLE_BIN) {
+                    "回收站".to_string()
+                } else {
+                    display_name_from_path(path)
+                }
+            })
+    } else {
+        display_name_from_path(path)
+    };
+    let kind = if is_virtual_shell_path(path) {
+        ItemKind::Drive
+    } else {
+        kind_from(0, false, Some(path), &display_name)
+    };
     let id = item_id(Some(path.into()), &display_name);
     Ok(DesktopItem {
         id,

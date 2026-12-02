@@ -110,17 +110,19 @@
   栅栏升级为唯一 DesktopInbox。
 - **空白栅栏**：控制中心“添加栅栏”菜单选择“空白栅栏”；不绑定目录，成员由拖拽决定。
   栅栏模式下还可直接右键桌面空白处弹出同一菜单；原始桌面模式 / Quick hide 自动停用该钩子。
-- **桌面收件箱**：只读镜像；启动时实时扫描，默认侧边栏；镜像“用户桌面 + 公共桌面”两个目录（与实际桌面一致），
+- **桌面收件箱**：只读桌面镜像；默认侧边栏；成员只来自“用户桌面 + 公共桌面”的图标枚举与桌面变动监听，
+  禁止拖入/粘贴/移出/删除（2026-11-25 裁决；变动监听待实现）。
   启动时统一 `reanchor_fences` 把越界栅栏夹回虚拟屏，避免旧布局让栅栏左侧被屏幕裁掉；
-  用户从收件箱拖到分类栅栏时，
-  源栅栏写入 `suppressed_paths`，目标栅栏增加引用，避免同一文件重复显示。
+  用户从收件箱拖到分类栅栏**一律复制**（收件箱保留、目标新增），不写 `suppressed_paths`。
   启动时若已有其它栅栏但没有收件箱，会自动补一个；也可在“添加栅栏 → 桌面收件箱”手动创建。
-- **跨栅栏拖放**：拖到另一个栅栏 = 分类；默认 Move，Ctrl = Copy；多选一条撤销记录；
+- **跨栅栏拖放**：拖到另一个栅栏 = 分类；普通栅栏之间默认 Move、Ctrl = Copy，
+  收件箱/门户来源一律 Copy；多选一条撤销记录；
   拖到所有栅栏之外 = 现有 OLE 拖出。门户目标在 OLE 与内部拖拽中都拒绝。
   为穿过栅栏间空隙，离开源栅栏后延迟 400ms 才启动 OLE；期间进入目标栅栏优先分类。
   按住 Shift 可立即拖出到桌面/资源管理器。
 - **文件夹门户**：文件夹拖入普通栅栏时弹出“文件夹图标 / 链接为文件夹门户”；门户只读，
-  成员由目录镜像决定，拖入被拒绝；`mirror_linked_fence` 只对 mirrored kind 生效。
+  成员由目录镜像决定，拖入被拒绝；只能复制拖出，禁止移出/删除引用；
+  `mirror_linked_fence` 只对 mirrored kind 生效。
 - **右键菜单**：新建空白栅栏、更改文件夹、解除门户、设为桌面收件箱。
 
 ### 2.8 栅栏外观设置与控制中心主从布局
@@ -145,9 +147,9 @@
   支持关闭/仅高亮/放大。
 - **显示开关/占位**：栅栏可独立隐藏（alpha=0、保留成员）；网格/侧边栏的图标选中占位
   为围绕图标中心的正方形。内边距统一按 `pad` 计算，标题隐藏时不再额外多一份上下留白。
-- **收件箱只读/复制**：`DesktopInbox` 与 `FolderPortal` 一起被 OLE 目标、内部分类目标、
-  粘贴/删除入口拒绝；从收件箱拖出到资源管理器只允许 `DROPEFFECT_COPY`，拖到分类栅栏
-  强制 `ClassifyMode::Copy`。
+- **收件箱只读/复制**：`DesktopInbox` 与 `FolderPortal` 一起被 OLE 目标、内部分类目标拒绝；
+  收件箱另拒绝移出/删除，从收件箱拖出到资源管理器只允许 `DROPEFFECT_COPY`，拖到分类栅栏
+  强制 `ClassifyMode::Copy`。门户同样拒绝移出/删除，拖出强制 `COPY`；右键只留“打开/复制”（2026-11-25 已收口，见需求 §7.1.7）。
 - **右键/重命名**：桌面右键始终保留 Windows 原菜单并在末尾追加常驻 Sylva 子菜单
   （含“切换栅栏/原始桌面”）；图标菜单同样追加 Sylva 子菜单；栅栏右键新增
   “在控制中心管理此栅栏”“选择全部项目”“隐藏/显示此栅栏”。控制中心详情标题右侧新增“重命名”。
@@ -202,7 +204,7 @@
 
 ## 5. 验证状态
 
-- [x] `cargo test --workspace`：137 passed（core 53 / app 40 / render 26 / shell 18）
+- [x] `cargo test --workspace`：161 passed（core 64 / app 50 / render 26 / shell 21）
 - [x] `cargo clippy --workspace --all-targets -- -D warnings`
 - [x] `cargo fmt --all -- --check`
 - [ ] Windows 10 / 11 人工验收（拖入/拖出/无效类型/强杀恢复/Quick hide/自启/多屏 DPI）
@@ -211,6 +213,48 @@
 > 本机自动 smoke：应用能加载 redb、启动恢复守卫并干净退出；但当前会话在
 > `OverlayWindow::create` 被桌面权限拒绝（0x80070005），未进入 GUI 拖放验证。
 > 这是执行环境限制，需在交互式桌面会话执行人工验收。
+
+### 2.11 只读收口与视觉基线首批（2026-11-25）
+
+- **只读镜像**：`FenceKind::is_read_only()` 统一门禁；收件箱/门户拒绝拖入、粘贴、移出、删除与重排；
+  OLE 与内部分类拖出强制 `COPY`；只读图标右键只留“打开/复制”；标题带显示锁 + “只读”。
+- **视觉基线**：栅栏/控制中心内阴影 + 顶部高光（不扩大命中区域，避免外阴影拦截鼠标）；
+  空栅栏空状态；底部撤销 toast（3s，overlay 一次性定时器，可点击撤销）；悬停才显形的 3px/40% 滚动条；
+  拖拽抬升（0.96 不透明度）。
+- **结构化拖放**：shell 预校验空路径 / 超长 / 系统保护 / 不存在路径，`Drop` 返回 `DropOutcome`（accepted / rejected + reason / effect）；
+  app 落库时合并结果，部分失败 toast“已添加 N 项 · M 项失败”，拒绝原因写日志；OLE 效果按 accepted 是否为空返回 `LINK`/`NONE`。
+- **兼容**：无持久化 schema 变更；场景模型新增只读/折叠/拖放悬停/抬升/滚动条可见与 toast 字段。
+- **验证**：`cargo test --workspace` 160 passed（core 64 / app 49 / render 26 / shell 21）；clippy、fmt 通过；
+  GUI 视觉与只读/拖放交互仍待 Windows 10/11 人工验收。
+
+### 2.12 桌面图标变动监听（2026-11-25）
+
+- **shell**：新增 `desktop_watch::DesktopWatcher`，用 `FindFirstChangeNotificationW` 监听用户桌面 + 公共桌面；
+  后台线程等待 stop 事件与目录通知，变化时 `PostMessageW(WM_SYLVA_DESKTOP_CHANGED)` 唤醒 overlay；
+  Drop 时 SetEvent + join + FindCloseChangeNotification，退出不等下一次文件变化。
+- **render**：`WM_SYLVA_DESKTOP_CHANGED` → `OverlayEvent::DesktopChanged`。
+- **app**：Runtime 持有 watcher；收到事件后 `reconcile_fences`，有变化即 `commit_or_rollback("桌面图标变动同步")`；
+  监听启动失败只 warn，4s `SyncLibrary` 继续兜底。
+- **验证**：160 passed（core 64 / app 49 / render 26 / shell 21）；新增 shell 测试（缺失目录返回 None、存在目录可启动且 Drop 快速返回）；
+  真实桌面新增/删除/改名的 ≤1s 同步仍待 Windows 10/11 人工验收。
+
+### 2.13 周期同步后台化（2026-11-25）
+
+- **core**：新增 `sync::SyncDiff` / `FenceSyncDiff`（纯数据，无 IO/Win32）。
+- **app**：`capture_sync_snapshot` 在 UI 线程只克隆路径/镜像根/抑制列表；`compute_sync_diff` 在后台线程做
+  `read_dir` 与 `Path::exists`；`SyncLibrary` 只发起线程并置 `sync_inflight`，结果通过 `OverlayEvent::SyncDiff`
+  回到主线程，`apply_sync_diff` 原子应用（失效标记 + 新增镜像项）后 `commit_or_rollback`。
+- **兜底**：30s inflight 超时允许重试；线程启动失败复位标志并记日志；4s 心跳本身不重绘。
+- **验证**：161 passed（core 64 / app 50 / render 26 / shell 21）；新增 app 测试（后台 diff 能报告新文件与失效引用）；
+  真实断网/拔盘下 4s 同步不阻塞消息循环仍待 Windows 10/11 人工验收。
+
+### 2.14 折叠动画与接管重试（2026-11-25）
+
+- **折叠动画**：`FoldAnim` 160ms 视觉高度补间；目标布局仍按折叠/展开态计算，场景层插值高度与 `scroll_view`，
+  靠裁剪逐步揭示/收起；双击标题与控制中心按钮共用 `toggle_fence_fold`，动画定时器到期自动停表。
+- **接管重试**：`OverlayWindow::create` 对目标层嵌入最多重试 3 次；仍失败用空 owner 创建普通悬浮窗，
+  每次失败与降级写 `tracing::warn!`，应用继续可用。
+- **验证**：161 passed（core 64 / app 50 / render 26 / shell 21）；clippy、fmt 通过；折叠观感与降级窗口仍待 Windows 10/11 人工验收。
 
 ---
 

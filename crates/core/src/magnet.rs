@@ -290,22 +290,25 @@ fn apply_min(r: &mut Rect, free: FreeSides, min_w: f32, min_h: f32) {
 /// 旧实现把上限算成 `screen.right() - r.x`，当栅栏本身已在屏幕边外（显示拓扑
 /// 变化、旧数据越界）时该值为负 → 宽高被压成 0，拖一下就"缩成一条线"。
 fn clamp_resize(r: &mut Rect, screen: &Rect, free: FreeSides, min_w: f32, min_h: f32) {
-    if free.left_free() {
-        r.x = r.x.max(screen.x);
+    if free.left_free() && r.x < screen.x {
+        // 锚定右边不动：左缘夹到屏幕左边时同步缩减宽度，避免把右边往外推出去。
+        let right = r.right();
+        r.x = screen.x;
+        r.w = (right - r.x).max(min_w);
     }
     if free.right_free() {
         let m = screen.right() - r.x;
         if m <= 0.0 {
-            // 栅栏整体已在屏幕右缘之外（旧数据/显示变化）：把它拉回屏幕内，
-            // 而不是把宽度钳成 0（用户看到的"缩成一条线"）。
             r.w = r.w.max(min_w);
             r.x = (screen.right() - r.w).max(screen.x);
         } else if r.w > m {
             r.w = m;
         }
     }
-    if free.top_free() {
-        r.y = r.y.max(screen.y);
+    if free.top_free() && r.y < screen.y {
+        let bottom = r.bottom();
+        r.y = screen.y;
+        r.h = (bottom - r.y).max(min_h);
     }
     if free.bottom_free() {
         let m = screen.bottom() - r.y;
@@ -695,5 +698,37 @@ mod tests {
         assert!(FreeSides::Left.left_free() && !FreeSides::Left.right_free());
         assert!(FreeSides::BottomLeft.left_free() && FreeSides::BottomLeft.bottom_free());
         assert!(!FreeSides::BottomLeft.top_free() && !FreeSides::BottomLeft.right_free());
+    }
+
+    #[test]
+    fn clamp_resize_preserves_opposite_edge_when_clamping_left_top() {
+        let screen = Rect::new(0.0, 0.0, 1920.0, 1080.0);
+        // 拖左缘越过 screen.x：右缘 500 必须保持不动，宽度收窄到 500（不能把右缘往右推）
+        let left_over = Rect::new(-40.0, 100.0, 540.0, 200.0);
+        let out_l = settle_resize(&left_over, &[], &screen, FreeSides::Left, 200.0, 60.0, 12.0);
+        assert_eq!(out_l.x, 0.0);
+        assert!(
+            (out_l.right() - 500.0).abs() < 0.01,
+            "right={}",
+            out_l.right()
+        );
+
+        // 拖上缘越过 screen.y：下缘 350 必须保持不动，高度收窄到 350
+        let top_over = Rect::new(100.0, -30.0, 300.0, 380.0);
+        let out_t = settle_resize(
+            &top_over,
+            &[],
+            &screen,
+            FreeSides::TopRight,
+            200.0,
+            60.0,
+            12.0,
+        );
+        assert_eq!(out_t.y, 0.0);
+        assert!(
+            (out_t.bottom() - 350.0).abs() < 0.01,
+            "bottom={}",
+            out_t.bottom()
+        );
     }
 }
