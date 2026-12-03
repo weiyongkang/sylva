@@ -1,0 +1,114 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release tag (e.g. v0.1.0). Leave empty to use v<Cargo.toml version>."
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+            scripts/installer/target
+          key: ${{ runner.os }}-release-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-release-cargo-
+
+      - name: Resolve version tag
+        id: meta
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ("${{ github.event_name }}" -eq "push" -and "${{ github.ref_type }}" -eq "tag") {
+            $tag = "${{ github.ref_name }}"
+          } elseif ("${{ inputs.version }}".Trim().Length -gt 0) {
+            $tag = "${{ inputs.version }}".Trim()
+          } else {
+            $m = Select-String -Path "Cargo.toml" -Pattern '^\s*version\s*=\s*"([^"]+)"' | Select-Object -First 1
+            if (-not $m) { throw "Failed to read version from Cargo.toml" }
+            $tag = "v" + $m.Matches[0].Groups[1].Value
+          }
+          Write-Host "Release tag: $tag"
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Verify formatting, clippy, and tests
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+
+      - name: Build Sylva release binary
+        run: cargo build --release
+
+      - name: Build Sylva graphical installer
+        run: cargo build --release --manifest-path scripts/installer/Cargo.toml
+
+      - name: Package portable ZIP, installer EXE, and SHA256SUMS
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $out = "release-out"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+
+          $stage = Join-Path $out "portable-stage"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target\release\sylva.exe" $stage -Force
+          Copy-Item "README.md", "README_EN.md", "LICENSE" $stage -Force
+
+          $zipName = "Sylva-$tag-windows-x86_64-portable.zip"
+          $zipPath = Join-Path $out $zipName
+          Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -Force
+          Remove-Item $stage -Recurse -Force
+
+          $setupName = "Sylva-Setup-$tag-x86_64.exe"
+          $setupPath = Join-Path $out $setupName
+          Copy-Item "scripts\installer\target\release\sylva-installer.exe" $setupPath -Force
+
+          $hashes = @($zipPath, $setupPath) | ForEach-Object {
+            $h = (Get-FileHash -Path $_ -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$h  $(Split-Path -Leaf $_)"
+          }
+          $hashes | Out-File -FilePath (Join-Path $out "SHA256SUMS.txt") -Encoding ascii
+
+          Get-ChildItem $out | Format-Table Name, Length -AutoSize
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: sylva-${{ steps.meta.outputs.tag }}-windows-x86_64
+          path: release-out/*
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: Sylva ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            release-out/Sylva-${{ steps.meta.outputs.tag }}-windows-x86_64-portable.zip
+            release-out/Sylva-Setup-${{ steps.meta.outputs.tag }}-x86_64.exe
+            release-out/SHA256SUMS.txt

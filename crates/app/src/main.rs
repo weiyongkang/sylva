@@ -69,10 +69,11 @@ pub(crate) use windows::Win32::UI::Shell::{
     IFileOpenDialog, IShellItem, SHAppBarMessage, SIGDN_FILESYSPATH,
 };
 pub(crate) use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, GetSystemMetrics, HMENU, MF_CHECKED,
-    MF_GRAYED, MF_SEPARATOR, MF_STRING, PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    SetProcessDPIAware, SystemParametersInfoW, TPM_NONOTIFY, TPM_RETURNCMD, TrackPopupMenu,
+    AppendMenuW, CreatePopupMenu, DestroyMenu, FindWindowW, GetCursorPos, GetSystemMetrics, HMENU,
+    MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, PostMessageW, SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPI_GETWORKAREA,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetProcessDPIAware, SystemParametersInfoW, TPM_NONOTIFY,
+    TPM_RETURNCMD, TrackPopupMenu,
 };
 pub(crate) use windows::core::{BOOL, PCWSTR, PWSTR};
 
@@ -88,10 +89,11 @@ pub(crate) use sylva_core::model::{
 pub(crate) use sylva_core::storage::DeskStore;
 pub(crate) use sylva_core::sync::SyncDiff;
 pub(crate) use sylva_render::{
-    Compositor, ConsoleHit, ConsolePage, ConsoleZone, FenceHit, GRIP_SIZE, GuideLine, HitModel,
-    IconHit, ListColumns, OverlayEvent, OverlayWindow, RectF, RenderDevice, ResizeZone, Scene,
-    SceneConsole, SceneEdit, SceneFence, SceneHud, SceneIcon, SceneToast, Theme, ToastHit,
-    WM_APP_QUIT, WM_SYLVA_DESKTOP_CHANGED, WM_SYLVA_INJECT, run_message_loop,
+    CLASS_NAME, Compositor, ConsoleHit, ConsolePage, ConsoleZone, FenceHit, GRIP_SIZE, GuideLine,
+    HitModel, IconHit, ListColumns, OverlayEvent, OverlayWindow, RectF, RenderDevice, ResizeZone,
+    Scene, SceneConsole, SceneEdit, SceneFence, SceneHud, SceneIcon, SceneToast, Theme, ToastHit,
+    WM_APP_QUIT, WM_SYLVA_DESKTOP_CHANGED, WM_SYLVA_INJECT, WM_SYLVA_OPEN_CONSOLE,
+    run_message_loop,
 };
 pub(crate) use sylva_shell::desktop_watch::DesktopWatcher;
 pub(crate) use sylva_shell::icons::IconData;
@@ -177,7 +179,12 @@ impl IconGuard {
         }
         let hidden = hierarchy.hide_icons();
         if !hidden {
-            // 没有真实图标视图可隐藏：不需要恢复守卫。
+            if hierarchy.list_view.is_some() {
+                tracing::warn!(
+                    "隐藏真实桌面图标未生效（可能受 Windows UIPI 权限隔离限制：Explorer 权限高于 Sylva）"
+                );
+            }
+            // 没有成功隐藏真实图标视图：不需要恢复守卫。
             marker.clear();
         }
         Self {
@@ -436,7 +443,19 @@ fn main() {
         }
     };
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-        eprintln!("Sylva 已在运行，本次启动退出（单实例）");
+        // 已有实例运行时重复启动 exe：唤醒已有实例并直接打开控制中心，避免用户误以为程序无响应。
+        let cls: Vec<u16> = CLASS_NAME
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        if let Ok(existing) = unsafe { FindWindowW(PCWSTR(cls.as_ptr()), PCWSTR::null()) }
+            && !existing.is_invalid()
+        {
+            unsafe {
+                let _ = PostMessageW(Some(existing), WM_SYLVA_OPEN_CONSOLE, WPARAM(0), LPARAM(0));
+            }
+        }
+        eprintln!("Sylva 已在运行，已唤醒已有实例打开控制中心");
         return;
     }
 
@@ -497,6 +516,10 @@ fn main() {
             return;
         }
     };
+    // Release 版无控制台窗口，捕获未处理 panic 写入日志，避免无声退出难以排查。
+    std::panic::set_hook(Box::new(|info| {
+        tracing::error!("未捕获 panic: {info}");
+    }));
 
     if let Err(e) = run(&data_dir) {
         tracing::error!("启动失败: {e:?}");
@@ -645,9 +668,10 @@ fn run(data_dir: &std::path::Path) -> sylva_core::Result<()> {
                 f.sidebar_collapsed = false;
                 dock_reanchor += 1;
             }
-            let wa = work_area_rect(overlay.x as f32, overlay.y as f32, vw as f32, vh as f32);
+            let wa = work_area_rect(overlay.x as f32, overlay.y as f32, vw as f32, vh as f32)
+                .inset(desk.settings.desktop_inset * theme.scale);
             let b = sidebar_dock_rect(theme.scale, f, &wa);
-            // 夹在工作区内（任务栏扣除后），下沿不越过任务栏
+            // 夹在桌面安全区内（扣除任务栏与桌面留白边距），与普通栅栏保持一致边距
             let b = clamp_sidebar_work_rect(b, wa, f.appearance.sidebar_pos);
             if f.bounds != b {
                 f.bounds = b;
@@ -731,6 +755,12 @@ fn run(data_dir: &std::path::Path) -> sylva_core::Result<()> {
     tracing::info!(icons = items.len(), "开始提取图标位图（初始化阶段）");
     memory::report("图标提取前");
 
+    // 手动运行 exe（非开机自启参数）时直接打开控制中心，方便用户立即可见并配置；
+    // 开机自启传 `--autostart` 时保持静默驻留。
+    let is_autostart = std::env::args().any(|a| a == "--autostart");
+    if !is_autostart {
+        desk.console_open = true;
+    }
     // 5) 初始场景 + 呈现 + 命中模型
     // 读取控制台开关（供动画器初始面板进度）——先取值再构造 Runtime，避免字段求值移动冲突。
     let console_open = desk.console_open;
@@ -848,7 +878,14 @@ fn run(data_dir: &std::path::Path) -> sylva_core::Result<()> {
     if layout_changed {
         let _ = rt.store.save(&rt.desk);
     }
-    if !rt.desk.settings.onboarding_dismissed {
+    if overlay.is_degraded() {
+        rt.toast = Some(Toast {
+            text: "桌面接管受权限隔离限制 (0x80070005)：Explorer 权限高于 Sylva，请右键「以管理员身份运行」"
+                .to_string(),
+            until: Instant::now() + std::time::Duration::from_secs(12),
+            action: ToastAction::Info,
+        });
+    } else if !rt.desk.settings.onboarding_dismissed {
         rt.toast = Some(Toast {
             text: "Sylva 仅引用不移动磁盘文件 · 右键桌面空白新建栅栏或切回原桌面 · 双击标题折叠"
                 .to_string(),
@@ -949,8 +986,12 @@ fn run(data_dir: &std::path::Path) -> sylva_core::Result<()> {
         tracing::info!(ms, "SYLVA_AUTOSTOP_MS 已设置，到点自动退出");
     }
 
+    // 所有启动初始化（COM 枚举、图标提取、首帧呈现）已全部完成，即将进入消息循环：
+    // 此时再安装 WH_MOUSE_LL 钩子，避免启动耗时触发 Windows LowLevelHooksTimeout 静默摘钩。
+    overlay.install_desktop_hook();
+
     tracing::info!(
-        "Sylva 已就绪：拖边缘/角缩放、标题栏拖动、双击打开、文件拖入/粘贴添加；Ctrl+Alt+T 控制中心，Ctrl+Shift+F10 退出"
+        "Sylva 已就绪：拖边缘/角缩放、标题栏拖动、双击打开、文件拖入/粘贴添加；Ctrl+Shift+T 控制中心，Ctrl+Shift+H 快速隐藏，Ctrl+Shift+F 搜索，Ctrl+Shift+F10 退出"
     );
     run_message_loop();
 
@@ -1150,7 +1191,7 @@ pub(crate) fn monitor_work_area(rt: &Runtime, rect: &Rect) -> Rect {
 }
 
 /// 栅栏可放置区域 = 所在显示器工作区向内收 DESKTOP_INSET（四边留白）。
-fn fence_placement(rt: &Runtime, rect: &Rect) -> Rect {
+pub(crate) fn fence_placement(rt: &Runtime, rect: &Rect) -> Rect {
     monitor_work_area(rt, rect).inset(desktop_inset(rt))
 }
 
@@ -1185,6 +1226,7 @@ fn is_popup_dismiss_event(ev: &OverlayEvent) -> bool {
             | OverlayEvent::IconClicked { .. }
             | OverlayEvent::IconDoubleClicked { .. }
             | OverlayEvent::IconDragOut { .. }
+            | OverlayEvent::IconDropToBlank { .. }
             | OverlayEvent::IconClassifyDrop { .. }
             | OverlayEvent::SelectDrag { .. }
             | OverlayEvent::ContextMenu { .. }
@@ -1448,7 +1490,6 @@ fn handle_event(rt: &mut Runtime, ev: OverlayEvent) -> Option<HitModel> {
                 ResizeZone::TopRight => FreeSides::TopRight,
             };
             let cand = Rect::new(nx, ny, nw, nh);
-            let wa = monitor_work_area(rt, &cand);
             let place = fence_placement(rt, &cand);
             // 缩放吸附：只吸可动边（锚定边纹丝不动）。
             let threshold = if is_alt_down() {
@@ -1471,14 +1512,14 @@ fn handle_event(rt: &mut Runtime, ev: OverlayEvent) -> Option<HitModel> {
             if let Some(f) = rt.desk.fences.get(fence)
                 && f.appearance.layout == FenceLayout::Sidebar
             {
-                let d = sidebar_dock_rect(rt.theme.scale, f, &wa);
+                let d = sidebar_dock_rect(rt.theme.scale, f, &place);
                 out = if f.appearance.sidebar_pos == SidebarPosition::Top {
                     Rect::new(out.x, d.y, out.w, d.h)
                 } else {
                     Rect::new(d.x, out.y, d.w, out.h)
                 };
-                // 夹在工作区内（任务栏扣除后）：纵向 dock 下沿不越过任务栏
-                out = clamp_sidebar_work_rect(out, wa, f.appearance.sidebar_pos);
+                // 夹在桌面安全区内（任务栏与桌面留白边距扣除后），与普通栅栏保持一致边距
+                out = clamp_sidebar_work_rect(out, place, f.appearance.sidebar_pos);
             }
             set_drag_feedback(rt, &out, &others, &place);
             if let Some(f) = rt.desk.fences.get_mut(fence) {
@@ -1549,7 +1590,17 @@ fn handle_event(rt: &mut Runtime, ev: OverlayEvent) -> Option<HitModel> {
                 };
                 rt.dragging_icon = None;
                 match result {
-                    Ok(effect) => tracing::info!(count = paths.len(), ?effect, "拖出完成"),
+                    Ok(effect) => {
+                        tracing::info!(count = paths.len(), ?effect, "拖出完成");
+                        // 若从普通栅栏拖出后释放在桌面空白处（非 Esc 取消且非拖到其他应用/资源管理器）：
+                        // 从当前栅栏移除引用，并在桌面收件箱自动刷新取消隐藏。
+                        if effect == DropEffect::None
+                            && !copy_only
+                            && is_cursor_on_desktop_blank(rt)
+                        {
+                            remove_dragged_to_blank(rt, fence, icon);
+                        }
+                    }
                     Err(e) => tracing::warn!("拖出失败: {e}"),
                 }
                 // 拖出可能被目标移动/删除：重新校验引用（失效项标记 invalid，不猜新路径）。
@@ -1557,6 +1608,12 @@ fn handle_event(rt: &mut Runtime, ev: OverlayEvent) -> Option<HitModel> {
                 if reconcile_fences(rt) {
                     commit_or_rollback(rt, before, "拖出后同步引用");
                 }
+            }
+        }
+        OverlayEvent::IconDropToBlank { fence, icon } => {
+            clear_reorder_and_drop_state(rt);
+            if is_cursor_on_desktop_blank(rt) {
+                remove_dragged_to_blank(rt, fence, icon);
             }
         }
         OverlayEvent::IconClassifyDrag {
@@ -2495,14 +2552,17 @@ fn handle_event(rt: &mut Runtime, ev: OverlayEvent) -> Option<HitModel> {
                             .max(1.0);
                         match l {
                             FenceLayout::List => {
-                                let w = list_auto_width(rt, i);
+                                let cur_bounds =
+                                    rt.desk.fences.get(i).map(|f| f.bounds).unwrap_or_default();
+                                let place = fence_placement(rt, &cur_bounds);
+                                let (lw, lh) = default_list_size(rt.theme.scale, &place);
                                 if let Some(f) = rt.desk.fences.get_mut(i) {
                                     f.appearance.layout = l;
                                     f.sidebar_collapsed = false;
                                     f.scroll = 0.0;
-                                    f.bounds.w = w;
-                                    // 切到列表时重置为自适应高度（按内容最多 8 行，避免沿用侧边栏/网格旧高度）。
-                                    f.bounds.h = 0.0;
+                                    f.bounds.w = lw;
+                                    // 默认列表布局栅栏：1/4 屏宽 × 1/4 屏高。
+                                    f.bounds.h = lh;
                                 }
                             }
                             FenceLayout::Grid => {
@@ -2517,6 +2577,9 @@ fn handle_event(rt: &mut Runtime, ev: OverlayEvent) -> Option<HitModel> {
                                 }
                             }
                             FenceLayout::Sidebar => {
+                                let cur_bounds =
+                                    rt.desk.fences.get(i).map(|f| f.bounds).unwrap_or_default();
+                                let wa = fence_placement(rt, &cur_bounds);
                                 if let Some(f) = rt.desk.fences.get_mut(i) {
                                     f.appearance.layout = l;
                                     f.sidebar_collapsed = false;
@@ -2525,7 +2588,6 @@ fn handle_event(rt: &mut Runtime, ev: OverlayEvent) -> Option<HitModel> {
                                     if f.state == FenceState::Folded {
                                         f.state = FenceState::Expanded;
                                     }
-                                    let wa = work_area_rect(rt.origin.0, rt.origin.1, rt.vw, rt.vh);
                                     let b = sidebar_dock_rect(rt.theme.scale, f, &wa);
                                     f.bounds =
                                         clamp_sidebar_work_rect(b, wa, f.appearance.sidebar_pos);
@@ -2752,13 +2814,13 @@ fn handle_event(rt: &mut Runtime, ev: OverlayEvent) -> Option<HitModel> {
                     let i = rt
                         .selected_fence
                         .min(rt.desk.fences.len().saturating_sub(1));
+                    let cur_bounds = rt.desk.fences.get(i).map(|f| f.bounds).unwrap_or_default();
+                    let wa = fence_placement(rt, &cur_bounds);
                     if let Some(f) = rt.desk.fences.get_mut(i) {
                         f.appearance.sidebar_pos = pos;
-                        // 位置切换：重新停靠到新的一侧（否则只高亮、不移动）
+                        // 位置切换：重新停靠到新的一侧（保留桌面安全区边距）
                         if f.appearance.layout == FenceLayout::Sidebar {
-                            let wa = work_area_rect(rt.origin.0, rt.origin.1, rt.vw, rt.vh);
                             let b = sidebar_dock_rect(rt.theme.scale, f, &wa);
-                            // 夹在工作区内（任务栏扣除后），下沿不越过任务栏
                             f.bounds = clamp_sidebar_work_rect(b, wa, f.appearance.sidebar_pos);
                         }
                     }
@@ -2783,17 +2845,7 @@ fn handle_event(rt: &mut Runtime, ev: OverlayEvent) -> Option<HitModel> {
                                     .map(|n| n.to_string_lossy().into_owned())
                                     .unwrap_or_else(|| format!("栅栏 {}", rt.desk.next_fence_id()));
                                 let id = rt.desk.next_fence_id();
-                                let s = rt.theme.scale;
-                                let w = 360.0 * s;
-                                let h = 220.0 * s;
-                                let start = Rect::new(80.0 * s, 120.0 * s, w, h);
-                                let others = (0..rt.desk.fences.len())
-                                    .map(|j| fence_collision_rect(rt, j))
-                                    .collect::<Vec<_>>();
-                                let screen = screen_rect(rt);
-                                let out = settle_move(&start, &others, &screen, fence_gap(rt));
-                                let bounds =
-                                    Rect::new(out.x.round(), out.y.round(), w.round(), h.round());
+                                let bounds = default_fence_bounds(rt);
                                 rt.desk.fences.push(Fence {
                                     id,
                                     title: Some(title),
@@ -2801,7 +2853,7 @@ fn handle_event(rt: &mut Runtime, ev: OverlayEvent) -> Option<HitModel> {
                                     bounds,
                                     state: FenceState::Expanded,
                                     icon_ids: Vec::new(),
-                                    appearance: FenceAppearance::default(),
+                                    appearance: FenceAppearance::default_grid(),
                                     kind: FenceKind::FolderPortal,
                                     scroll: 0.0,
                                     storage_path: Some(dir),
@@ -3185,9 +3237,18 @@ fn handle_event(rt: &mut Runtime, ev: OverlayEvent) -> Option<HitModel> {
         }
         OverlayEvent::TrayToggle => {
             let open = !rt.desk.console_open;
+            if open {
+                rt.quick_hide = false;
+            }
             rt.desk.console_open = open;
             let _ = rt.store.save(&rt.desk);
             start_panel_tween(rt, if open { 1.0 } else { 0.0 });
+        }
+        OverlayEvent::OpenConsole => {
+            rt.quick_hide = false;
+            rt.desk.console_open = true;
+            let _ = rt.store.save(&rt.desk);
+            start_panel_tween(rt, 1.0);
         }
         OverlayEvent::TrayMenu => {
             let _modal = WatchdogModalGuard::enter();
@@ -3526,8 +3587,61 @@ pub(crate) fn open_folder_in_explorer(path: &str) {
     }
 }
 
-/// 一键整理全部可见非侧边栏栅栏：按列流式排布进主屏安全区，保持用户尺寸与设定间距。
+/// 一键智能整理桌面（参考左右分区美学布局）：
+/// 1. 自动分析桌面收件箱中的未归类图标内容（类型、扩展名与中英文语义关键词），
+///    按规则创建/复用默认 `3×2` 小图标九宫格折叠分类栅栏并批量归类（严格经由 `classify_move`，不移动磁盘文件）；
+/// 2. 默认桌面收件箱采用列表布局（1/4 屏宽 × 1/4 屏高），固定锚定在**左上角**留白安全区；
+/// 3. 其余可见非侧边栏栅栏全部在**右侧**从最右列开始**自上而下**精确填充，满列后依次向左开新列，
+///    四周保留统一外边距与栅栏间距，并自动避开左上角桌面收件箱，杜绝重叠与贴边；
+/// 4. 全程自动创建布局快照并单事务提交，支持一键撤销/回滚。
 fn tidy_all_fences(rt: &mut Runtime) {
+    let _ = crate::snapshot::snapshot_before(rt, "智能一键整理");
+    let before = rt.desk.clone();
+    let prev_len = rt.desk.fences.len();
+
+    let s = rt.theme.scale;
+    let wa = work_area_rect(rt.origin.0, rt.origin.1, rt.vw, rt.vh);
+    // 保证四周至少 16 DIP 舒适外边距、栅栏间至少 12 DIP 间距，绝不贴边。
+    let inset = desktop_inset(rt).max(16.0 * s);
+    let gap = fence_gap(rt).max(12.0 * s);
+    let base_place = Rect::new(
+        wa.x + inset,
+        wa.y + inset,
+        (wa.w - 2.0 * inset).max(200.0),
+        (wa.h - 2.0 * inset).max(200.0),
+    );
+
+    // 默认桌面栅栏统一采用列表布局（1/4 屏宽 × 1/4 屏高），固定置于左上角安全区。
+    let (list_w, list_h) = default_list_size(s, &base_place);
+    if let Some(inbox) = rt
+        .desk
+        .fences
+        .iter_mut()
+        .find(|f| f.kind == FenceKind::DesktopInbox)
+        && (inbox.appearance.layout == FenceLayout::Sidebar
+            || inbox.bounds.w <= 0.5
+            || inbox.bounds.h <= 0.5)
+    {
+        inbox.appearance.layout = FenceLayout::List;
+        inbox.appearance.show_title = true;
+        inbox.appearance.show_labels = true;
+        inbox.sidebar_collapsed = false;
+        inbox.scroll = 0.0;
+        inbox.bounds.w = list_w;
+        inbox.bounds.h = list_h;
+    }
+
+    let report = sylva_core::organize::auto_organize_desk(&mut rt.desk);
+    if rt.desk.fences.len() != prev_len {
+        rt.last_layout_h.resize(rt.desk.fences.len(), 0.0);
+        // 新建的 3×2 默认网格栅栏按固定 3 列小尺寸精确算宽，高度自动派生贴合 2 行。
+        for i in prev_len..rt.desk.fences.len() {
+            let w = grid_auto_width(rt, i);
+            rt.desk.fences[i].bounds.w = w.round();
+            rt.desk.fences[i].bounds.h = 0.0;
+        }
+    }
+
     let visible: Vec<usize> = rt
         .desk
         .fences
@@ -3536,42 +3650,122 @@ fn tidy_all_fences(rt: &mut Runtime) {
         .filter(|(_, f)| !f.appearance.hidden && f.appearance.layout != FenceLayout::Sidebar)
         .map(|(i, _)| i)
         .collect();
-    if visible.is_empty() {
-        show_toast(rt, "没有可整理显示的栅栏", ToastAction::Info);
+    if visible.is_empty() && report.classified_count == 0 {
+        show_toast(rt, "没有可整理的桌面图标或栅栏", ToastAction::Info);
         return;
     }
-    let _ = crate::snapshot::snapshot_before(rt, "整理全部栅栏");
-    let before = rt.desk.clone();
-    let wa = work_area_rect(rt.origin.0, rt.origin.1, rt.vw, rt.vh);
-    let inset = desktop_inset(rt);
-    let gap = fence_gap(rt);
+
+    // 若主屏存在仍处于侧边栏停靠的可见栅栏，主动让出其占用区避免重叠。
+    let mut left_edge = base_place.x;
+    let mut top_edge = base_place.y;
+    let mut right_edge = base_place.right();
+    let bottom_edge = base_place.bottom();
+    for f in &rt.desk.fences {
+        if f.appearance.hidden || f.appearance.layout != FenceLayout::Sidebar {
+            continue;
+        }
+        if f.bounds.right() < wa.x || f.bounds.x > wa.right() {
+            continue;
+        }
+        match f.appearance.sidebar_pos {
+            SidebarPosition::Top => top_edge = top_edge.max(f.bounds.bottom() + gap),
+            SidebarPosition::Left => left_edge = left_edge.max(f.bounds.right() + gap),
+            SidebarPosition::Right => right_edge = right_edge.min(f.bounds.x - gap),
+        }
+    }
     let place = Rect::new(
-        wa.x + inset,
-        wa.y + inset,
-        (wa.w - 2.0 * inset).max(200.0),
-        (wa.h - 2.0 * inset).max(200.0),
+        left_edge,
+        top_edge,
+        (right_edge - left_edge).max(200.0),
+        (bottom_edge - top_edge).max(200.0),
     );
-    let mut cx = place.x;
+
+    // 1. 左上角：固定摆放默认桌面收件箱（保留左侧与顶部外边距）。
+    let mut inbox_rect: Option<Rect> = None;
+    let mut right_fences: Vec<usize> = Vec::with_capacity(visible.len());
+    for i in visible {
+        if rt.desk.fences[i].kind == FenceKind::DesktopInbox {
+            let w = rt.desk.fences[i].bounds.w.max(MIN_FENCE_W * s).min(place.w);
+            let h = exact_fence_tidy_height(rt, i).min(place.h);
+            rt.desk.fences[i].bounds.x = place.x.round();
+            rt.desk.fences[i].bounds.y = place.y.round();
+            inbox_rect = Some(Rect::new(place.x.round(), place.y.round(), w.round(), h));
+        } else {
+            right_fences.push(i);
+        }
+    }
+
+    // 同类宽度归组：网格分类栅栏优先排在最右列起，列表/门户栅栏紧随其后，每列左右齐平无锯齿。
+    right_fences.sort_by_key(|&i| match rt.desk.fences[i].appearance.layout {
+        FenceLayout::Grid => 0usize,
+        FenceLayout::List => 1usize,
+        FenceLayout::Sidebar => 2usize,
+    });
+
+    // 2. 右侧区域：从最右列开始自上而下填充，满列后依次向左开新列，自动避开左上角桌面收件箱。
+    let mut right_cursor = place.right();
     let mut cy = place.y;
     let mut col_w = 0.0f32;
-    for i in visible {
-        let w = rt.desk.fences[i].bounds.w.max(MIN_FENCE_W * rt.theme.scale);
-        let h = fence_height(rt, i).max(MIN_FENCE_H * rt.theme.scale);
-        if cy > place.y && cy + h > place.bottom() {
-            cx += col_w + gap;
+    for i in right_fences {
+        let w = rt.desk.fences[i]
+            .bounds
+            .w
+            .max(MIN_FENCE_W * s)
+            .min(place.w)
+            .round();
+        let h = exact_fence_tidy_height(rt, i);
+        let width_mismatch = col_w > 0.0 && (w - col_w).abs() > 32.0 * s;
+        if cy > place.y && (cy + h > place.bottom() + 0.5 || width_mismatch) {
+            right_cursor -= col_w + gap;
             cy = place.y;
             col_w = 0.0;
         }
-        let nx = cx.clamp(place.x, (place.right() - w).max(place.x));
+        let nx = (right_cursor - w).clamp(place.x, (place.right() - w).max(place.x));
+        // 若向左延伸到与左上角桌面收件箱水平重叠，则该列从桌面收件箱下方起排。
+        if let Some(ib) = inbox_rect
+            && nx < ib.right() + gap
+            && cy < ib.bottom() + gap
+        {
+            cy = (ib.bottom() + gap).min((place.bottom() - h).max(place.y));
+        }
         let ny = cy.clamp(place.y, (place.bottom() - h).max(place.y));
         rt.desk.fences[i].bounds.x = nx.round();
         rt.desk.fences[i].bounds.y = ny.round();
-        cy += h + gap;
+        cy = ny + h + gap;
         col_w = col_w.max(w);
     }
-    if commit_or_rollback(rt, before, "整理全部栅栏") {
-        show_toast(rt, "已自动整理全部栅栏布局", ToastAction::Info);
+    if commit_or_rollback(rt, before, "智能一键整理") {
+        let msg = if report.classified_count > 0 {
+            format!(
+                "已智能归类 {} 项到 {} 个栅栏（桌面在左，分类从右向左整齐排布）",
+                report.classified_count, report.touched_fences
+            )
+        } else {
+            "已按左右分区自动整理全部栅栏布局".to_string()
+        };
+        show_toast(rt, msg, ToastAction::Info);
     }
+}
+
+/// 精确计算栅栏在整理排布时的真实渲染高度（与 `layout_fence_with_opts` 同源，杜绝估算偏差导致的重叠或间距不均）。
+fn exact_fence_tidy_height(rt: &Runtime, i: usize) -> f32 {
+    let Some(f) = rt.desk.fences.get(i) else {
+        return MIN_FENCE_H * rt.theme.scale;
+    };
+    let sf = layout_fence_with_opts(
+        &rt.theme,
+        f,
+        &rt.desk,
+        &rt.bitmap_ids,
+        None,
+        &[],
+        None,
+        i,
+        false,
+        false,
+        None,
+    );
+    sf.height.max(MIN_FENCE_H * rt.theme.scale).round()
 }
 
 /// 把命中模型中的栅栏矩形同步给 OLE 拖放目标（屏幕坐标 = 虚拟坐标 + overlay 原点）。
@@ -3753,8 +3947,8 @@ fn reanchor_fences(rt: &mut Runtime) -> bool {
     for i in 0..rt.desk.fences.len() {
         let bounds = rt.desk.fences[i].bounds;
         if rt.desk.fences[i].appearance.layout == FenceLayout::Sidebar {
-            // 侧边栏按所在显示器工作区重钉（多屏时不再被夹回主屏）
-            let wa = monitor_work_area(rt, &bounds);
+            // 侧边栏按所在显示器安全工作区重钉（保留桌面留白边距，多屏时不再被夹回主屏）
+            let wa = fence_placement(rt, &bounds);
             let b = sidebar_dock_rect(rt.theme.scale, &rt.desk.fences[i], &wa);
             let b = clamp_sidebar_work_rect(b, wa, rt.desk.fences[i].appearance.sidebar_pos);
             if rt.desk.fences[i].bounds != b {
@@ -3762,13 +3956,25 @@ fn reanchor_fences(rt: &mut Runtime) -> bool {
                 changed = true;
             }
         } else {
-            // 普通栅栏：夹回所在显示器的"工作区 − 安全区"，与拖动时同一套边界
+            // 普通/列表栅栏：夹回所在显示器的"工作区 − 安全区"，与拖动时同一套边界；
+            // 首次创建的默认列表桌面栅栏（宽高为 0）按 1/4 屏宽 × 1/4 屏高锚定至左上角安全区。
             let place = fence_placement(rt, &bounds);
-            let (nx, ny) =
-                clamp_into_rect(bounds.x, bounds.y, bounds.w, fence_height(rt, i), &place);
-            if nx != rt.desk.fences[i].bounds.x || ny != rt.desk.fences[i].bounds.y {
-                rt.desk.fences[i].bounds.x = nx;
-                rt.desk.fences[i].bounds.y = ny;
+            let mut b = bounds;
+            if rt.desk.fences[i].appearance.layout == FenceLayout::List
+                && (b.w <= 0.5 || b.h <= 0.5)
+            {
+                let (lw, lh) = default_list_size(rt.theme.scale, &place);
+                b.w = lw;
+                b.h = lh;
+                b.x = place.x.round();
+                b.y = place.y.round();
+            }
+            let eff_h = if b.h > 0.5 { b.h } else { fence_height(rt, i) };
+            let (nx, ny) = clamp_into_rect(b.x, b.y, b.w, eff_h, &place);
+            b.x = nx;
+            b.y = ny;
+            if b != rt.desk.fences[i].bounds {
+                rt.desk.fences[i].bounds = b;
                 changed = true;
             }
         }
@@ -4245,6 +4451,52 @@ fn selection_has_read_only(rt: &Runtime) -> bool {
     })
 }
 
+/// 判断当前鼠标位置是否落在桌面空白处（非栅栏/非其他应用窗口，且未按 Esc 取消）。
+fn is_cursor_on_desktop_blank(rt: &Runtime) -> bool {
+    let esc_down = unsafe {
+        windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(VK_ESCAPE.0 as i32) < 0
+    };
+    if esc_down {
+        return false;
+    }
+    let (sx, sy) = cursor_screen();
+    let pt = POINT { x: sx, y: sy };
+    let target = unsafe { windows::Win32::UI::WindowsAndMessaging::WindowFromPoint(pt) };
+    if target == rt.hwnd || !sylva_shell::takeover::is_desktop_background_hwnd(target) {
+        return false;
+    }
+    let vx = sx as f32 - rt.origin.0;
+    let vy = sy as f32 - rt.origin.1;
+    !rt.desk.fences.iter().enumerate().any(|(i, f)| {
+        if f.appearance.hidden {
+            return false;
+        }
+        let h = fence_height(rt, i).max(f.bounds.h);
+        vx >= f.bounds.x && vx <= f.bounds.right() && vy >= f.bounds.y && vy <= f.bounds.y + h
+    })
+}
+
+/// 图标从普通栅栏拖到桌面空白处松手：从当前栅栏移除引用（不删磁盘文件），
+/// 桌面收件箱因「隐藏其他栅栏已有项」自动取消隐藏并刷新显示。
+fn remove_dragged_to_blank(rt: &mut Runtime, fence: usize, icon: usize) {
+    let read_only = rt
+        .desk
+        .fences
+        .get(fence)
+        .map(|f| f.kind.is_read_only())
+        .unwrap_or(true);
+    if read_only {
+        return;
+    }
+    let key = (fence, icon);
+    if rt.selected.len() > 1 && rt.selected.contains(&key) {
+        remove_selected_with_label(rt, "拖到空白移出栅栏", "已移出栅栏");
+    } else {
+        remove_fence_icon(rt, fence, icon);
+    }
+    spawn_background_sync(rt);
+}
+
 /// 选中集合的路径快照（复制到剪贴板用）。
 fn selected_paths(rt: &Runtime) -> Vec<String> {
     selected_ids(rt)
@@ -4362,17 +4614,33 @@ fn clamp_fence_list_scroll(rt: &Runtime, idx: usize, scale: f32) -> f32 {
     scroll.max(0.0)
 }
 
-/// 新栅栏的默认矩形：按当前屏幕做一次碰撞避让，避免叠在已有栅栏上。
+/// 新建默认网格栅栏的矩形（3×2 小图标无标签网格，高度自动派生，从右侧安全区避让落位）。
 fn default_fence_bounds(rt: &Runtime) -> Rect {
     let s = rt.theme.scale;
-    let w = 360.0 * s;
-    let h = 220.0 * s;
-    let start = Rect::new(80.0 * s, 120.0 * s, w, h);
+    let def = FenceAppearance::default_grid();
+    let wa = work_area_rect(rt.origin.0, rt.origin.1, rt.vw, rt.vh);
+    let max_w = (wa.w - 40.0 * s).max(MIN_FENCE_W * s);
+    let w = grid_auto_width_for(
+        def.cell,
+        def.show_labels,
+        def.padding,
+        def.grid_cols,
+        6,
+        s,
+        max_w,
+    )
+    .round();
+    let cell = sylva_core::layout::cell_metrics(def.cell, def.show_labels, s);
+    let pad = def.padding * s;
+    let est_h = (pad * 2.0 + cell.cell_h * 0.5 + def.grid_rows as f32 * cell.cell_h)
+        .max(MIN_FENCE_H * s)
+        .round();
+    let place = fence_placement(rt, &wa);
+    let start = Rect::new((place.right() - w).max(place.x), place.y, w, est_h);
     let others = other_bounds(rt, usize::MAX);
-    // 落点限制在"桌面安全区"内：新栅栏不会贴边，也不会压住任务栏。
-    let place = fence_placement(rt, &start);
     let out = settle_move(&start, &others, &place, fence_gap(rt));
-    Rect::new(out.x.round(), out.y.round(), w.round(), h.round())
+    // bounds.h = 0.0 使渲染按固定 3×2 行列精确派生高度，底部不留空白。
+    Rect::new(out.x.round(), out.y.round(), w, 0.0)
 }
 
 /// 桌面空白处右键：Windows 原始桌面菜单 + Sylva 子菜单。
@@ -4504,7 +4772,7 @@ fn create_portal_fence(rt: &mut Runtime, dir: &str) {
         bounds: default_fence_bounds(rt),
         state: FenceState::Expanded,
         icon_ids: Vec::new(),
-        appearance: FenceAppearance::default(),
+        appearance: FenceAppearance::default_grid(),
         kind: FenceKind::FolderPortal,
         scroll: 0.0,
         storage_path: Some(dir.to_string()),
@@ -4610,7 +4878,7 @@ fn create_blank_fence(rt: &mut Runtime) {
         bounds: default_fence_bounds(rt),
         state: FenceState::Expanded,
         icon_ids: Vec::new(),
-        appearance: FenceAppearance::default(),
+        appearance: FenceAppearance::default_grid(),
         kind: FenceKind::Manual,
         scroll: 0.0,
         storage_path: None,

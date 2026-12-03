@@ -35,10 +35,10 @@ pub use compositor::Compositor;
 pub use device::RenderDevice;
 pub use draw::{IconStore, TextFormats, draw_scene};
 pub use overlay::{
-    CONSOLE_HOTKEY_ID, ConsoleHit, ConsoleZone, FenceHit, GRIP_SIZE, HitModel, IconHit,
+    CLASS_NAME, CONSOLE_HOTKEY_ID, ConsoleHit, ConsoleZone, FenceHit, GRIP_SIZE, HitModel, IconHit,
     OverlayEvent, OverlayWindow, QUICK_HIDE_HOTKEY_ID, QUIT_HOTKEY_ID, RectF, ResizeZone,
     SEARCH_HOTKEY_ID, SearchHit, ToastHit, WM_APP_QUIT, WM_SYLVA_DESKTOP_CHANGED, WM_SYLVA_INJECT,
-    run_message_loop,
+    WM_SYLVA_OPEN_CONSOLE, run_message_loop,
 };
 pub use scene::{
     ConsolePage, GuideLine, ListColumns, OverflowCell, Scene, SceneConsole, SceneEdit, SceneFence,

@@ -34,24 +34,6 @@ pub(crate) fn system_dark_mode() -> bool {
     status.is_ok() && data == 0
 }
 
-/// 列表布局下建议的栅栏宽度：名称列 + 类型/修改日期/大小三列 + 内边距。
-pub(crate) fn list_auto_width(rt: &Runtime, fence: usize) -> f32 {
-    let f = &rt.desk.fences[fence];
-    let s = rt.theme.scale;
-    let max_w: f32 = f
-        .icon_ids
-        .iter()
-        .filter_map(|id| rt.desk.icons.get(id))
-        .map(|ic| label_width(&ic.display_name, rt.theme.label.size))
-        .fold(0.0, f32::max);
-    let fixed = (LIST_TYPE_W + LIST_MOD_W + LIST_SIZE_W + LIST_COL_GAP * 3.0) * s;
-    let base =
-        f.appearance.padding * s * 2.0 + LIST_ICON_SIZE * s + rt.theme.list_label_gap + max_w;
-    let wa = work_area_rect(rt.origin.0, rt.origin.1, rt.vw, rt.vh);
-    let max_allowed = (wa.w - 2.0 * rt.desk.settings.desktop_inset * s).max(260.0 * s);
-    (base + fixed).clamp(420.0 * s, max_allowed)
-}
-
 /// 网格布局下建议的栅栏宽度（纯计算，便于单测）：
 /// - 若用户显式设定了固定列数 `grid_cols > 0`，按设定列数 × 单元格宽 + 左右内边距；
 /// - 否则按可见项目数自动选取均衡列数（空栏 4 列，少项 2~4 列，多项最多 5 列），并限制在工作区宽度内。
@@ -134,19 +116,24 @@ fn known_folder_path(id: &windows::core::GUID) -> Option<String> {
     }
 }
 
+/// 默认列表布局栅栏的初始尺寸：主屏四分之一宽度 × 四分之一高度（夹紧在工作区与最小尺寸内）。
+pub(crate) fn default_list_size(scale: f32, wa: &Rect) -> (f32, f32) {
+    let (screen_w, screen_h) = primary_screen_size();
+    let max_w = wa.w.max(MIN_FENCE_W * scale);
+    let max_h = wa.h.max(MIN_FENCE_H * scale);
+    let w = (screen_w / 4.0).clamp(MIN_FENCE_W * scale, max_w).round();
+    let h = (screen_h / 4.0).clamp(MIN_FENCE_H * scale, max_h).round();
+    (w, h)
+}
+
 pub(crate) fn seed_fences(desk: &mut Desk, _items: &[DesktopItem], _theme: &Theme) {
     if !desk.fences.is_empty() {
         return;
     }
-    // 默认创建一个侧边栏栅栏，链接到用户桌面文件夹。
-    // 不预填 icon_ids——reconcile_fences 会在启动后扫描文件夹自动同步内容。
-    // 用 Shell API 获取真实桌面路径（用户可能把桌面移到 D 盘等非默认位置）。
+    // 默认创建一个列表布局的桌面收件箱栅栏，链接到用户桌面文件夹；
+    // 初始尺寸为 1/4 屏宽 × 1/4 屏高（由启动 reanchor_fences 按工作区锚定）。
     let desktop_dir = shell_desktop_path().unwrap_or_default();
-    let appearance = FenceAppearance {
-        layout: FenceLayout::Sidebar,
-        sidebar_pos: SidebarPosition::Top,
-        ..FenceAppearance::default()
-    };
+    let appearance = FenceAppearance::default_list();
     let storage = if desktop_dir.is_empty() {
         None
     } else {
@@ -154,13 +141,13 @@ pub(crate) fn seed_fences(desk: &mut Desk, _items: &[DesktopItem], _theme: &Them
     };
     tracing::info!(
         storage = storage.as_deref().unwrap_or("(无)"),
-        "首次运行：已创建默认桌面侧边栏（内容将由文件夹同步填充）"
+        "首次运行：已创建默认桌面列表栅栏（内容将由文件夹同步填充）"
     );
     let f = Fence {
         id: desk.next_fence_id(),
         title: Some("桌面".into()),
         monitor_id: 0,
-        bounds: Rect::new(0.0, 0.0, 0.0, 0.0), // sidebar_dock_rect 会在启动锚定时计算
+        bounds: Rect::new(0.0, 0.0, 0.0, 0.0), // 启动 reanchor_fences 按 1/4 屏锚定
         state: FenceState::Expanded,
         icon_ids: Vec::new(), // 空——由 reconcile_fences 从文件夹同步填充
         appearance,
@@ -225,11 +212,7 @@ pub(crate) fn ensure_desktop_inbox(desk: &mut Desk, desktop: Option<&str>) -> bo
             bounds: Rect::default(),
             state: FenceState::Expanded,
             icon_ids: Vec::new(),
-            appearance: FenceAppearance {
-                layout: FenceLayout::Sidebar,
-                sidebar_pos: SidebarPosition::Top,
-                ..FenceAppearance::default()
-            },
+            appearance: FenceAppearance::default_list(),
             kind: FenceKind::DesktopInbox,
             scroll: 0.0,
             storage_path: Some(path.to_string()),
@@ -276,11 +259,13 @@ pub(crate) fn build_scene(rt: &mut Runtime, now: Instant) -> Scene {
         // 超过工作区。这里按工作区重新钉一次高度，保证内容超出时 scroll_max > 0，
         // 滚轮才有可滚动范围（侧边栏「不能滚动」故障根因之一）。
         if f.appearance.layout == FenceLayout::Sidebar {
-            // 多显示器支持：按该侧边栏所在显示器的真实工作区计算，不强制拉回主屏。
-            let wa = crate::monitor_work_area(rt, &f.bounds);
+            // 多显示器 + 桌面留白边距：按该侧边栏所在显示器的安全工作区计算，与普通栅栏边距对齐。
+            let wa = crate::fence_placement(rt, &f.bounds);
             let horizontal = f.appearance.sidebar_pos == SidebarPosition::Top;
             let overflow = f.bounds.h <= 0.5
                 || f.bounds.h > wa.h + 0.5
+                || f.bounds.x < wa.x - 0.5
+                || f.bounds.y < wa.y - 0.5
                 || (horizontal && (f.bounds.w <= 0.5 || f.bounds.w > wa.w + 0.5));
             if overflow {
                 let dock = sidebar_dock_rect(rt.theme.scale, &f, &wa);
@@ -483,7 +468,12 @@ pub(crate) fn build_scene(rt: &mut Runtime, now: Instant) -> Scene {
         };
         let pad = 14.0 * s;
         let text_w = estimate_text_width(&t.text, rt.theme.label.size);
-        let w = (text_w + action_w + pad * 3.0).min((wa.w - 32.0 * s).max(180.0 * s));
+        let raw_w = if action_w > 0.0 {
+            text_w + action_w + pad * 2.5
+        } else {
+            text_w + pad * 2.0 + 4.0 * s
+        };
+        let w = raw_w.min((wa.w - 32.0 * s).max(180.0 * s)).round();
         let h = 36.0 * s;
         let x = wa.x + (wa.w - w) / 2.0;
         let y = wa.y + wa.h - h - 24.0 * s;
@@ -1360,17 +1350,17 @@ pub(crate) fn clamp_sidebar_work_rect(r: Rect, wa: Rect, pos: SidebarPosition) -
             if out.h > wa.h {
                 out.h = wa.h;
             }
-            out.y = out.y.clamp(wa.y, wa.bottom() - out.h);
+            out.y = out.y.clamp(wa.y, (wa.bottom() - out.h).max(wa.y));
         }
         SidebarPosition::Top => {
             if out.w > wa.w {
                 out.w = wa.w;
             }
-            out.x = out.x.clamp(wa.x, wa.right() - out.w);
+            out.x = out.x.clamp(wa.x, (wa.right() - out.w).max(wa.x));
             if out.h > wa.h {
                 out.h = wa.h;
             }
-            out.y = out.y.clamp(wa.y, wa.bottom() - out.h);
+            out.y = out.y.clamp(wa.y, (wa.bottom() - out.h).max(wa.y));
         }
     }
     out
@@ -1396,7 +1386,8 @@ pub(crate) fn sidebar_dock_rect(scale: f32, fence: &Fence, wa: &Rect) -> Rect {
             // 紧贴放大图标：宽 = 1.5×图标 + 两侧呼吸边，图标在 dock 内居中（放大围绕
             // 中心展开），1.5× 时恰被完整容纳。高 = 内容 + 上下内边距，夹到工作区内。
             let w = sidebar_dock_thickness(icon_size, scale);
-            let h = (content + pad * 2.0).clamp(100.0 * scale, wa.h);
+            let max_h = wa.h.max(0.0);
+            let h = (content + pad * 2.0).clamp((100.0 * scale).min(max_h), max_h);
             let x = if fence.appearance.sidebar_pos == SidebarPosition::Left {
                 wa.x
             } else {
@@ -1407,7 +1398,8 @@ pub(crate) fn sidebar_dock_rect(scale: f32, fence: &Fence, wa: &Rect) -> Rect {
         SidebarPosition::Top => {
             // 横向 dock：厚度对称于纵向（1.5×图标 + 两侧呼吸边），宽随内容自适应。
             let h = sidebar_dock_thickness(icon_size, scale);
-            let w = (content + pad * 2.0).clamp(100.0 * scale, wa.w);
+            let max_w = wa.w.max(0.0);
+            let w = (content + pad * 2.0).clamp((100.0 * scale).min(max_w), max_w);
             Rect::new(wa.x + ((wa.w - w) / 2.0).max(0.0), wa.y, w, h)
         }
     }
@@ -1618,33 +1610,40 @@ pub(crate) struct SidebarGeom {
     pub pos: SidebarPosition,
 }
 
-/// 侧边栏悬停工具提示矩形：完整名称放在图标旁侧，钳制到虚拟屏幕内。
+/// 侧边栏悬停工具提示矩形：完整名称放在放大后图标的旁侧，钳制到虚拟屏幕内。
 ///
 /// 纵向 dock（左/右）放图标右侧/左侧、垂直居中对齐；横向 dock（上）放图标下方、
-/// 水平居中对齐。宽度按文本估算 + 20% 安全余量，保证绘制层按同一口径判断时
-/// 不会截断文字。
+/// 水平居中对齐。偏移计入悬停放大半径，避免气泡压住放大后的图标。
 pub(crate) fn sidebar_tooltip_rect(geom: &SidebarGeom, icon: &SceneIcon, label: &str) -> RectF {
-    let pad = 7.0 * geom.scale;
-    let w = (estimate_text_width(label, geom.font_size) * 1.2 + pad * 2.0).max(geom.font_size);
-    let h = geom.font_size * 1.6 + pad * 2.0;
-    let gap = 10.0 * geom.scale;
+    let s = geom.scale;
+    let pad_x = 10.0 * s;
+    let pad_y = 5.0 * s;
+    let max_w = (geom.vw - 16.0 * s).max(60.0 * s);
+    let w = (estimate_text_width(label, geom.font_size) + pad_x * 2.0 + 4.0 * s)
+        .clamp(44.0 * s, max_w)
+        .round();
+    let h = (geom.font_size * 1.35 + pad_y * 2.0).round();
+    let gap = 8.0 * s;
+    let extra = icon.size * (icon.scale - 1.0).max(0.0) * 0.5;
     let (mut x, mut y) = match geom.pos {
         SidebarPosition::Left => {
             let y = icon.y + icon.size / 2.0 - h / 2.0;
-            (icon.x + icon.size + gap, y)
+            (icon.x + icon.size + extra + gap, y)
         }
         SidebarPosition::Right => {
             let y = icon.y + icon.size / 2.0 - h / 2.0;
-            (icon.x - gap - w, y)
+            (icon.x - extra - gap - w, y)
         }
         SidebarPosition::Top => {
             let x = icon.x + icon.size / 2.0 - w / 2.0;
-            (x, icon.y + icon.size + gap)
+            (x, icon.y + icon.size + extra + gap)
         }
     };
-    // 钳制到虚拟屏幕内（宽/高超出屏幕时贴边即可，不再外溢）
-    x = x.max(4.0).min((geom.vw - w).max(4.0));
-    y = y.max(4.0).min((geom.vh - h).max(4.0));
+    let margin = 6.0 * s;
+    let max_x = (geom.vw - w - margin).max(margin);
+    let max_y = (geom.vh - h - margin).max(margin);
+    x = x.clamp(margin, max_x).round();
+    y = y.clamp(margin, max_y).round();
     RectF { x, y, w, h }
 }
 
@@ -2299,6 +2298,22 @@ mod tests {
             clamp_sidebar_work_rect(dock, wa, SidebarPosition::Left),
             dock
         );
+    }
+
+    /// 回归测试：带小数 inset 后 `(wa.x + wa.w) - wa.w` 可能因 f32 舍入小于 `wa.x`，
+    /// `clamp_sidebar_work_rect` 不得因 `min > max` panic。
+    #[test]
+    fn clamp_sidebar_work_rect_inset_float_precision_never_panics() {
+        let scale = 1.35_f32;
+        let wa = Rect::new(0.0, 0.0, 2560.0, 1560.0).inset(12.0 * scale);
+        let mut f = test_fence(FenceLayout::Sidebar);
+        f.appearance.sidebar_pos = SidebarPosition::Top;
+        f.icon_ids = (0..75).map(|i| format!("id_{i}")).collect();
+        let dock = sidebar_dock_rect(scale, &f, &wa);
+        let out = clamp_sidebar_work_rect(dock, wa, SidebarPosition::Top);
+        assert!(out.x >= wa.x);
+        assert!(out.y >= wa.y);
+        assert!(out.w <= wa.w + 0.01);
     }
 
     /// 纵向 dock：宽 = 紧贴放大图标（1.5×图标 + 两侧 6 逻辑 px 呼吸边），

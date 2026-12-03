@@ -88,11 +88,17 @@ pub(crate) fn handle_tray_menu(rt: &mut Runtime) {
         let _ = AppendMenuW(menu, undo_flags, MENU_TRAY_UNDO, PCWSTR(s.as_ptr()));
         let s = wide("恢复上一份快照");
         let _ = AppendMenuW(menu, MF_STRING, MENU_TRAY_SNAPSHOT, PCWSTR(s.as_ptr()));
-        let s = wide(if rt.quick_hide {
-            "显示所有栅栏（Ctrl+Alt+H）"
+        let hide_hk = rt
+            .desk
+            .settings
+            .hotkeys
+            .spec(sylva_core::config::HotkeyAction::QuickHide);
+        let hide_label = if rt.quick_hide {
+            format!("显示所有栅栏（{hide_hk}）")
         } else {
-            "隐藏所有栅栏（Ctrl+Alt+H）"
-        });
+            format!("隐藏所有栅栏（{hide_hk}）")
+        };
+        let s = wide(&hide_label);
         let _ = AppendMenuW(menu, MF_STRING, MENU_TRAY_QUICK_HIDE, PCWSTR(s.as_ptr()));
         let lock_flags = if rt.desk.settings.lock_fences {
             MF_STRING | MF_CHECKED

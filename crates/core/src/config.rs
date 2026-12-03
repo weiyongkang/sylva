@@ -130,9 +130,9 @@ impl HotkeyAction {
 
     pub fn default_spec(self) -> &'static str {
         match self {
-            Self::Console => "Ctrl+Alt+T",
-            Self::QuickHide => "Ctrl+Alt+H",
-            Self::Search => "Ctrl+Alt+F",
+            Self::Console => "Ctrl+Shift+T",
+            Self::QuickHide => "Ctrl+Shift+H",
+            Self::Search => "Ctrl+Shift+F",
             Self::Quit => "Ctrl+Shift+F10",
         }
     }

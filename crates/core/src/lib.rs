@@ -21,6 +21,7 @@ pub mod history;
 pub mod layout;
 pub mod magnet;
 pub mod model;
+pub mod organize;
 pub mod snapshot;
 pub mod storage;
 pub mod sync;

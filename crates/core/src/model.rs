@@ -406,6 +406,32 @@ fn default_opacity() -> f32 {
     0.55
 }
 
+impl FenceAppearance {
+    /// 默认网格栅栏外观：网格布局、小尺寸图标、九宫格折叠、`3×2` 行列、显示标题、隐藏图标名称。
+    pub fn default_grid() -> Self {
+        Self {
+            layout: FenceLayout::Grid,
+            cell: CellSize::Small,
+            overflow: OverflowMode::Fold,
+            grid_cols: 3,
+            grid_rows: 2,
+            show_title: true,
+            show_labels: false,
+            ..Self::default()
+        }
+    }
+
+    /// 默认列表栅栏外观：列表布局、显示标题与文件名称详情列。
+    pub fn default_list() -> Self {
+        Self {
+            layout: FenceLayout::List,
+            show_title: true,
+            show_labels: true,
+            ..Self::default()
+        }
+    }
+}
+
 impl Default for FenceAppearance {
     fn default() -> Self {
         Self {

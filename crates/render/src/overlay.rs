@@ -15,6 +15,7 @@
 //! - 窗口状态（命中模型 / 拖拽状态 / 事件回调）保存在 `GWLP_USERDATA`，
 //!   由 `OverlayWindow` 独占生命周期，同一线程读写，无需跨线程同步。
 
+use std::cell::Cell;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, Ordering};
 
@@ -31,30 +32,32 @@ use windows::Win32::UI::Input::Ime::{
     ImmReleaseContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetDoubleClickTime, GetKeyState, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_SHIFT,
-    RegisterHotKey, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT,
-    TrackMouseEvent, UnregisterHotKey, VK_CONTROL, VK_F10, VK_MENU, VK_SHIFT,
+    GetDoubleClickTime, GetKeyState, HOT_KEY_MODIFIERS, MOD_CONTROL, MOD_SHIFT, RegisterHotKey,
+    ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    UnregisterHotKey, VK_CONTROL, VK_F10, VK_MENU, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+    Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     GWLP_USERDATA, GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics,
     GetWindowLongPtrW, GetWindowThreadProcessId, HC_ACTION, HCURSOR, HHOOK, HICON, HTCLIENT,
     HTTRANSPARENT, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS,
-    IDC_SIZENWSE, IDC_SIZEWE, KillTimer, LoadCursorW, LoadIconW, MSG, MSLLHOOKSTRUCT, PostMessageW,
-    PostQuitMessage, RegisterClassW, SM_CXDOUBLECLK, SM_CXVIRTUALSCREEN, SM_CYDOUBLECLK,
-    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_SHOWNA, SW_SHOWNOACTIVATE,
-    SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOREDRAW, SWP_NOZORDER, SendMessageW, SetCursor,
-    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow,
-    TranslateMessage, UnhookWindowsHookEx, WH_MOUSE_LL, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
-    WM_CTLCOLOREDIT, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND, WM_HOTKEY,
-    WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION,
-    WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCHITTEST, WM_QUERYENDSESSION, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
-    WM_SETICON, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_POPUP, WindowFromPoint,
+    IDC_SIZENWSE, IDC_SIZEWE, IDI_APPLICATION, KillTimer, LoadCursorW, LoadIconW, MSG,
+    MSLLHOOKSTRUCT, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+    SM_CXDOUBLECLK, SM_CXVIRTUALSCREEN, SM_CYDOUBLECLK, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SW_SHOWNA, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
+    SWP_NOREDRAW, SWP_NOZORDER, SendMessageW, SetCursor, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
+    UnhookWindowsHookEx, WH_MOUSE_LL, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_CTLCOLOREDIT,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND, WM_HOTKEY, WM_IME_COMPOSITION,
+    WM_IME_ENDCOMPOSITION, WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST,
+    WM_QUERYENDSESSION, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON, WM_SETTINGCHANGE,
+    WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
+    WindowFromPoint,
 };
 use windows::core::{PCWSTR, Result};
 
@@ -63,7 +66,7 @@ use sylva_core::model::{FenceLayout, FenceStyle, SidebarPosition};
 use sylva_core::sync::SyncDiff;
 
 /// 窗口类名（全局唯一，单实例）。
-const CLASS_NAME: &str = "SylvaOverlay";
+pub const CLASS_NAME: &str = "SylvaOverlay";
 /// 隐藏焦点代理窗口类名（独立顶层，离屏 1×1，DefWindowProc 处理即可）。
 const PROXY_CLASS: &str = "SylvaFocusProxy";
 
@@ -87,6 +90,9 @@ pub const WM_SYLVA_DESKTOP_CHANGED: u32 = 0x8000 + 5;
 
 /// 低层鼠标钩子捕获到“桌面空白处左键双击”（WM_APP + 6）：App 切换 Quick Hide。
 pub const WM_SYLVA_DESKTOP_DBLCLICK: u32 = 0x8000 + 6;
+
+/// 重复启动唤醒已有实例并打开控制中心（WM_APP + 7）。
+pub const WM_SYLVA_OPEN_CONSOLE: u32 = 0x8000 + 7;
 
 /// 托盘图标 ID（进程内唯一）。
 const TRAY_ID: u32 = 1;
@@ -419,6 +425,8 @@ pub enum OverlayEvent {
     },
     /// 图标被拖出栅栏（位移超过阈值）：App 解析路径并调用 OLE `SHDoDragDrop`。
     IconDragOut { fence: usize, icon: usize },
+    /// 图标从普通栅栏拖到桌面空白处松手：从源栅栏移除引用并在桌面收件箱恢复显示。
+    IconDropToBlank { fence: usize, icon: usize },
     /// 网格/列表内拖动图标排序：光标位置（App 据此算插入槽并出预览）。
     GridReorderDrag {
         fence: usize,
@@ -499,8 +507,10 @@ pub enum OverlayEvent {
     FenceScroll { fence: usize, delta: i32 },
     /// 托盘图标：右键（显示控制中心/退出菜单）。
     TrayMenu,
-    /// 托盘图标：双击（切换控制中心开合）。
+    /// 托盘图标：单击（切换控制中心开合）。
     TrayToggle,
+    /// 外部请求打开控制中心（如重复启动 exe 唤醒已有实例）。
+    OpenConsole,
     /// 控制台控件悬停变化（None = 移出所有控件；仅展开面板内上报）。
     ConsoleHover { zone: Option<ConsoleZone> },
     /// 控制台（插件面板）内点击某个控件。
@@ -687,7 +697,7 @@ pub struct OverlayWindow {
     degraded: bool,
     state: *mut WindowState,
     /// 低层鼠标钩子（桌面空白处右键）；Drop 时解除。
-    mouse_hook: Option<HHOOK>,
+    mouse_hook: Cell<Option<HHOOK>>,
 }
 
 impl OverlayWindow {
@@ -843,24 +853,15 @@ impl OverlayWindow {
             );
         }
 
-        // 托盘图标（通知区）：右键 = 控制中心菜单，双击 = 切换控制中心开合。
-        let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
-        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-        nid.hWnd = hwnd;
-        nid.uID = TRAY_ID;
-        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-        nid.uCallbackMessage = WM_TRAY;
-        nid.hIcon = hicon;
-        let tip = wide("Sylva 桌面栅栏");
-        for (i, c) in tip.iter().take(127).enumerate() {
-            nid.szTip[i] = *c;
-        }
-        let _ = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) };
+        // 托盘图标（通知区）：右键 = 控制中心菜单，左键单击 = 切换控制中心开合。
+        // 同时注册 TaskbarCreated 消息，Explorer 重启后自动补回托盘图标。
+        let _ = taskbar_created_msg();
+        register_tray_icon(hwnd, hicon);
 
         let empty = unsafe { CreateRectRgn(0, 0, 0, 0) };
         unsafe { SetWindowRgn(hwnd, Some(empty), false) };
 
-        // 全局热键：默认注册，后续可由 App 按 `AppSettings.hotkeys` 动态重绑。
+        // 全局热键：默认全部使用 Ctrl+Shift+组合键，后续由 App 按 `AppSettings.hotkeys` 动态重绑。
         let _ = unsafe {
             RegisterHotKey(
                 Some(hwnd),
@@ -873,7 +874,7 @@ impl OverlayWindow {
             RegisterHotKey(
                 Some(hwnd),
                 CONSOLE_HOTKEY_ID,
-                MOD_CONTROL | MOD_ALT,
+                MOD_CONTROL | MOD_SHIFT,
                 b'T' as u32,
             )
         };
@@ -881,7 +882,7 @@ impl OverlayWindow {
             RegisterHotKey(
                 Some(hwnd),
                 QUICK_HIDE_HOTKEY_ID,
-                MOD_CONTROL | MOD_ALT,
+                MOD_CONTROL | MOD_SHIFT,
                 b'H' as u32,
             )
         };
@@ -890,15 +891,11 @@ impl OverlayWindow {
             let _ = ShowWindow(proxy, SW_SHOWNOACTIVATE);
         }
 
-        // 低层鼠标钩子：使用原子变量保存句柄与开关，绝不在钩子内解引用 WindowState。
+        // 仅先记录窗口句柄与默认开关；低层鼠标钩子延迟到主循环启动前通过
+        // `install_desktop_hook` 安装，避免启动期同步枚举/提图阻塞消息泵触发
+        // Windows `LowLevelHooksTimeout` 静默摘钩。
         DESKTOP_HOOK_HWND.store(hwnd.0 as isize, Ordering::Release);
         DESKTOP_MENU_ENABLED.store(true, Ordering::Release);
-        let mouse_hook =
-            unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(desktop_mouse_hook), Some(hinstance), 0) }
-                .ok();
-        if mouse_hook.is_none() {
-            tracing::warn!("桌面空白处右键菜单钩子安装失败；仍可从托盘/栅栏右键添加栅栏");
-        }
 
         // 库同步定时器：周期触发 `SyncLibrary`（见 `WM_TIMER` 处理）
         let _ = unsafe { SetTimer(Some(hwnd), SYNC_LIBRARY_TIMER, SYNC_LIBRARY_MS, None) };
@@ -912,8 +909,28 @@ impl OverlayWindow {
             height: vh as u32,
             degraded,
             state: state_ptr,
-            mouse_hook,
+            mouse_hook: Cell::new(None),
         })
+    }
+
+    /// 安装桌面空白右键/双击低层鼠标钩子（应在首帧初始化完毕、即将进入消息循环前调用，
+    /// 防止启动耗时导致 Windows `LowLevelHooksTimeout` 静默卸载钩子）。
+    pub fn install_desktop_hook(&self) {
+        if self.mouse_hook.get().is_some() {
+            return;
+        }
+        let hinst = unsafe { GetModuleHandleW(None) }
+            .ok()
+            .map(|m| HINSTANCE(m.0));
+        match unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(desktop_mouse_hook), hinst, 0) } {
+            Ok(hook) => {
+                self.mouse_hook.set(Some(hook));
+                tracing::info!("桌面右键/双击鼠标钩子已就绪");
+            }
+            Err(e) => {
+                tracing::warn!("桌面空白处右键菜单钩子安装失败（{e}）；仍可从托盘/栅栏右键操作");
+            }
+        }
     }
 
     /// 应用命中模型：更新命中数据并把窗口区域裁剪为栅栏并集（区域外点击穿透）。
@@ -1031,7 +1048,7 @@ impl Drop for OverlayWindow {
     fn drop(&mut self) {
         // 先解除低层鼠标钩子并清空全局句柄，避免销毁期间再入。
         DESKTOP_HOOK_HWND.store(0, Ordering::Release);
-        if let Some(hook) = self.mouse_hook {
+        if let Some(hook) = self.mouse_hook.take() {
             unsafe {
                 let _ = UnhookWindowsHookEx(hook);
             }
@@ -1081,12 +1098,48 @@ fn virtual_screen() -> (i32, i32, i32, i32) {
     }
 }
 
-/// 加载 exe 内嵌主图标（资源 ID 1 = sylva.ico）。`LoadIconW` 返回系统共享图标句柄，
-/// 不需要（也不能）手动 `DestroyIcon`；资源缺失时返回空图标，调用方回落默认图标。
+/// 系统通知区重建广播消息（Explorer 重启时重新注册托盘图标）。
+fn taskbar_created_msg() -> u32 {
+    static MSG: OnceLock<u32> = OnceLock::new();
+    *MSG.get_or_init(|| {
+        let name = wide("TaskbarCreated");
+        unsafe { RegisterWindowMessageW(PCWSTR(name.as_ptr())) }
+    })
+}
+
+/// 注册（或刷新）系统托盘图标；失败时记告警，避免静默丢失通知区入口。
+fn register_tray_icon(hwnd: HWND, hicon: HICON) {
+    let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = TRAY_ID;
+    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    nid.uCallbackMessage = WM_TRAY;
+    nid.hIcon = hicon;
+    let tip = wide("Sylva 桌面栅栏");
+    for (i, c) in tip.iter().take(127).enumerate() {
+        nid.szTip[i] = *c;
+    }
+    let ok = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) }.as_bool()
+        || unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) }.as_bool();
+    if !ok {
+        let err = windows::core::Error::from_thread();
+        tracing::warn!(%err, "系统托盘图标注册失败");
+    }
+}
+
+/// 加载 exe 内嵌主图标（资源 ID 1 = sylva.ico），缺失时回退系统默认应用图标，
+/// 确保托盘图标与窗口图标永不为空。
 fn app_icon(hinstance: HINSTANCE) -> HICON {
     // MAKEINTRESOURCE(1)：资源 ID 1 = sylva.ico（不是真正的指针，clippy 误报时放行）
     #[allow(clippy::manual_dangling_ptr)]
-    unsafe { LoadIconW(Some(hinstance), PCWSTR(1 as *const u16)) }.unwrap_or_default()
+    let icon = unsafe { LoadIconW(Some(hinstance), PCWSTR(1 as *const u16)) }.ok();
+    if let Some(h) = icon
+        && !h.is_invalid()
+    {
+        return h;
+    }
+    unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or_default()
 }
 
 fn ensure_class(hinstance: HINSTANCE) {
@@ -1133,13 +1186,26 @@ fn ensure_proxy_class(hinstance: HINSTANCE) {
     });
 }
 
-/// 焦点代理窗口过程：全部消息交给默认处理（只是前台占位，不处理交互）。
+/// 焦点代理窗口过程：全部消息交给默认处理；额外监听 TaskbarCreated（无主顶层窗必收广播），
+/// 在 Explorer 重启后自动为 overlay 补回托盘图标。
 unsafe extern "system" fn proxy_proc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    let tb = taskbar_created_msg();
+    if tb != 0 && msg == tb {
+        let raw = DESKTOP_HOOK_HWND.load(Ordering::Acquire);
+        let overlay_hwnd = HWND(raw as *mut _);
+        if !overlay_hwnd.is_invalid() {
+            let hinst = unsafe { GetModuleHandleW(None) }
+                .map(|m| HINSTANCE(m.0))
+                .unwrap_or_default();
+            register_tray_icon(overlay_hwnd, app_icon(hinst));
+        }
+        return LRESULT(0);
+    }
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
@@ -1652,7 +1718,7 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
-        // 托盘图标回调：右键 → 控制中心菜单；双击 → 切换控制中心开合
+        // 托盘图标回调：右键 → 控制中心菜单；左键单击 → 切换控制中心开合
         WM_TRAY if lparam.0 as u32 == WM_RBUTTONUP => {
             let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState;
             if !ptr.is_null() {
@@ -1661,7 +1727,7 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
-        WM_TRAY if lparam.0 as u32 == WM_LBUTTONDBLCLK => {
+        WM_TRAY if lparam.0 as u32 == WM_LBUTTONUP => {
             let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState;
             if !ptr.is_null() {
                 let state = unsafe { &mut *ptr };
@@ -1876,6 +1942,14 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
+        WM_SYLVA_OPEN_CONSOLE => {
+            let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState;
+            if !ptr.is_null() {
+                let state = unsafe { &mut *ptr };
+                emit_event(hwnd, state, OverlayEvent::OpenConsole);
+            }
+            LRESULT(0)
+        }
         // 系统主题/深浅色切换（ImmersiveColorSet）：通知 App 刷新主题 Token。
         WM_SETTINGCHANGE => {
             let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState;
@@ -1930,7 +2004,17 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
-        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        _ => {
+            let tb = taskbar_created_msg();
+            if tb != 0 && msg == tb {
+                let hinst = unsafe { GetModuleHandleW(None) }
+                    .map(|m| HINSTANCE(m.0))
+                    .unwrap_or_default();
+                register_tray_icon(hwnd, app_icon(hinst));
+                return LRESULT(0);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
     }
 }
 
@@ -2814,8 +2898,8 @@ fn on_button_up(hwnd: HWND, state: &mut WindowState, mx: f32, my: f32) {
             .map(|f| f.id);
         let outside = outside_source(&state.model, drag.fence, mx, my);
 
-        // 释放前若已跨过空隙、但仍未进入目标栅栏：这里补一次“按释放点拖出”。
-        // 正常缓慢拖出由 DRAG_OUT_TIMER 启动；快速拖出走本条兜底。
+        // 释放前若已跨过空隙、但仍未进入目标栅栏且落在空白处：
+        // 直接按「拖到桌面空白移出」处理（此时左键已松开，不再无效启动 OLE 拖放）。
         if drag.pressed_icon.is_some()
             && moved2 > DRAG_OUT_THRESHOLD * DRAG_OUT_THRESHOLD
             && over_other.is_none()
@@ -2828,7 +2912,7 @@ fn on_button_up(hwnd: HWND, state: &mut WindowState, mx: f32, my: f32) {
             emit_event(
                 hwnd,
                 state,
-                OverlayEvent::IconDragOut {
+                OverlayEvent::IconDropToBlank {
                     fence: drag.fence,
                     icon: drag.pressed_icon.unwrap_or_default(),
                 },
@@ -2942,7 +3026,20 @@ fn on_button_up(hwnd: HWND, state: &mut WindowState, mx: f32, my: f32) {
                             ctrl: is_ctrl_down(),
                         },
                     ),
-                    None => emit_event(hwnd, state, OverlayEvent::IconClassifyCancel),
+                    None => {
+                        if outside {
+                            emit_event(
+                                hwnd,
+                                state,
+                                OverlayEvent::IconDropToBlank {
+                                    fence: drag.fence,
+                                    icon,
+                                },
+                            );
+                        } else {
+                            emit_event(hwnd, state, OverlayEvent::IconClassifyCancel);
+                        }
+                    }
                 }
             }
         } else if drag.kind == DragKind::Select {

@@ -511,7 +511,7 @@ fn draw_guides(target: &ID2D1RenderTarget, theme: &Theme, guides: &[GuideLine]) 
     Ok(())
 }
 
-/// 尺寸徽标（宽 × 高）：深色胶囊 + 强调色描边，跟随光标显示在栅栏右下角外侧。
+/// 尺寸徽标（宽 × 高）：主题自适应 Fluent 圆角胶囊 + 柔和强调色描边，文字水平垂直居中。
 fn draw_hud(
     target: &ID2D1RenderTarget,
     theme: &Theme,
@@ -520,34 +520,35 @@ fn draw_hud(
 ) -> Result<()> {
     let s = theme.scale;
     let font = theme.label.size;
-    let pad_x = 8.0 * s;
-    let pad_y = 4.0 * s;
-    let w = hud.w.max(font * 2.0);
+    let w = hud.w.max(font * 2.4);
     let h = hud.h.max(font * 1.6);
-    let rr = D2D1_ROUNDED_RECT {
-        rect: D2D_RECT_F {
-            left: hud.x,
-            top: hud.y,
-            right: hud.x + w,
-            bottom: hud.y + h,
-        },
-        radiusX: 6.0 * s,
-        radiusY: 6.0 * s,
+    let rect = D2D_RECT_F {
+        left: hud.x,
+        top: hud.y,
+        right: hud.x + w,
+        bottom: hud.y + h,
     };
+    let rr = D2D1_ROUNDED_RECT {
+        rect,
+        radiusX: 7.0 * s,
+        radiusY: 7.0 * s,
+    };
+    let a = theme.accent;
     let bg = unsafe { target.CreateSolidColorBrush(&theme.toast_bg.to_d2d(), None)? };
-    let edge = unsafe { target.CreateSolidColorBrush(&color(theme.accent), None)? };
-    let text_b = unsafe { target.CreateSolidColorBrush(&theme.toast_text.to_d2d(), None)? };
+    let edge = unsafe { target.CreateSolidColorBrush(&color([a[0], a[1], a[2], 0.65]), None)? };
+    let text_b = unsafe { target.CreateSolidColorBrush(&theme.text_primary.to_d2d(), None)? };
     unsafe {
         target.FillRoundedRectangle(&rr, &bg);
         target.DrawRoundedRectangle(&rr, &edge, 1.0, None);
     }
+    let pad_x = 6.0 * s;
     let lr = D2D_RECT_F {
-        left: hud.x + pad_x,
-        top: hud.y + pad_y,
-        right: hud.x + w - pad_x,
-        bottom: hud.y + h - pad_y,
+        left: rect.left + pad_x,
+        top: rect.top,
+        right: (rect.right - pad_x).max(rect.left + pad_x + 1.0),
+        bottom: rect.bottom,
     };
-    draw_text(target, &hud.text, &formats.label, lr, &text_b);
+    draw_text(target, &hud.text, &formats.label_center, lr, &text_b);
     Ok(())
 }
 
@@ -624,8 +625,24 @@ fn draw_fence_inner(
         radiusY: theme.fence_corner_radius,
     };
 
-    // 窗口模式：内部完全透明（仅描边）时跳过填充
+    // 窗口模式：内部完全透明（仅描边）时跳过填充；非透明栅栏增加极轻外阴影增强悬浮层次。
     if let Some(fill) = fence.fill_color {
+        let s = theme.scale;
+        let shadow_rr = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: fence.x - 1.0 * s,
+                top: fence.y + 0.5 * s,
+                right: fence.x + fence.width + 1.0 * s,
+                bottom: fence.y + fence.height + 2.0 * s,
+            },
+            radiusX: theme.fence_corner_radius + 1.0 * s,
+            radiusY: theme.fence_corner_radius + 1.0 * s,
+        };
+        let sh_alpha = if theme.is_light { 0.08 } else { 0.16 };
+        let sh_brush =
+            unsafe { target.CreateSolidColorBrush(&color([0.0, 0.0, 0.0, sh_alpha]), None)? };
+        unsafe { target.FillRoundedRectangle(&shadow_rr, &sh_brush) };
+
         let brush = unsafe { target.CreateSolidColorBrush(&color(fill), None)? };
         unsafe { target.FillRoundedRectangle(&rr, &brush) };
         // 轻微完整圆角内高光：沿圆角轮廓内缩 1px，避免顶部/底部突兀的直线白条或黑杠。
@@ -641,7 +658,7 @@ fn draw_fence_inner(
                 radiusX: (theme.fence_corner_radius - inset).max(0.0),
                 radiusY: (theme.fence_corner_radius - inset).max(0.0),
             };
-            let rim_alpha = if theme.is_light { 0.24 } else { 0.06 };
+            let rim_alpha = if theme.is_light { 0.28 } else { 0.07 };
             let rim =
                 unsafe { target.CreateSolidColorBrush(&color([1.0, 1.0, 1.0, rim_alpha]), None)? };
             unsafe { target.DrawRoundedRectangle(&inner_rr, &rim, 1.0, None) };
@@ -693,6 +710,29 @@ fn draw_fence_inner(
             tr,
             &brushes.title,
         );
+        // 展开态非侧边栏栅栏：在标题带与内容区之间画一条极淡的细分隔线，增强桌面卡片层次感。
+        if !fence.folded && fence.layout != FenceLayout::Sidebar {
+            let div_col = if theme.is_light {
+                [0.0, 0.0, 0.0, 0.07]
+            } else {
+                [1.0, 1.0, 1.0, 0.08]
+            };
+            let div_b = unsafe { target.CreateSolidColorBrush(&color(div_col), None)? };
+            let div_y = (fence.y + fence.padding + fence.header_h).round() + 0.5;
+            let x1 = fence.x + fence.padding;
+            let x2 = fence.x + fence.width - fence.padding;
+            if x2 > x1 + 4.0 {
+                unsafe {
+                    target.DrawLine(
+                        windows_numerics::Vector2 { X: x1, Y: div_y },
+                        windows_numerics::Vector2 { X: x2, Y: div_y },
+                        &div_b,
+                        1.0,
+                        None,
+                    );
+                }
+            }
+        }
     }
 
     // 只读镜像：标题带右侧显示锁 + 「只读」微标，弱化写操作预期；
@@ -851,6 +891,37 @@ fn draw_fence_inner(
                 target.FillRoundedRectangle(&highlight, &fill);
                 target.DrawRoundedRectangle(&highlight, &edge, 1.0, None);
             }
+        }
+    }
+
+    // 列表模式隔行极淡斑马纹：横向扫视名称与右侧详情列时不易串行（深浅主题自适应）。
+    if fence.layout == FenceLayout::List && fence.icons.len() > 1 {
+        let s = theme.scale;
+        let zebra_col = if theme.is_light {
+            [0.0, 0.0, 0.0, 0.025]
+        } else {
+            [1.0, 1.0, 1.0, 0.028]
+        };
+        let zebra_b = unsafe { target.CreateSolidColorBrush(&color(zebra_col), None)? };
+        let pad_v = (theme.list_row_gap * 0.42).clamp(2.5 * s, 5.0 * s);
+        let left = fence.content_left - 4.0 * s;
+        let right = fence.x + fence.width - fence.padding + 2.0 * s;
+        for (idx, icon) in fence.icons.iter().enumerate() {
+            if idx % 2 == 0 {
+                continue;
+            }
+            let row_core = icon.size.max(theme.label.size * 1.6);
+            let zrr = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left,
+                    top: icon.y - pad_v,
+                    right,
+                    bottom: icon.y + row_core + pad_v,
+                },
+                radiusX: 5.0 * s,
+                radiusY: 5.0 * s,
+            };
+            unsafe { target.FillRoundedRectangle(&zrr, &zebra_b) };
         }
     }
 
@@ -1231,19 +1302,21 @@ fn draw_fence_inner(
         unsafe { target.PopAxisAlignedClip() };
     }
 
-    // 悬停工具提示：标签被截断成「…」时显示完整名称（Windows 资源管理器风格）。
-    // 画在裁剪区之外、栅栏矩形之内（窗口区域 = 栅栏并集，区域外的绘制不可见）。
-    if fence.show_labels
-        && fence.hover_effect != HoverEffect::None
+    // 悬停工具提示：
+    // - 无标签网格模式（show_labels = false）：悬停图标时直接显示完整名称胶囊，便于辨识；
+    // - 有标签模式（网格/列表）：标签被截断成「…」时显示完整名称。
+    if fence.hover_effect != HoverEffect::None
+        && fence.layout != FenceLayout::Sidebar
         && let Some(hi) = fence.hover_icon
         && let Some(icon) = fence.icons.get(hi)
         && !icon.label.is_empty()
-        && label_max_width(fence, icon, theme) > 0.0
-        && !text_fits(
-            &icon.label,
-            label_max_width(fence, icon, theme),
-            theme.label.size,
-        )
+        && (!fence.show_labels
+            || (label_max_width(fence, icon, theme) > 0.0
+                && !text_fits(
+                    &icon.label,
+                    label_max_width(fence, icon, theme),
+                    theme.label.size,
+                )))
     {
         draw_tooltip(
             target,
@@ -1265,31 +1338,18 @@ fn draw_fence_inner(
         && let Some(icon) = fence.icons.get(hi)
         && !icon.label.is_empty()
     {
-        let s = theme.scale;
-        let pad = 7.0 * s;
-        let rr = D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F {
+        draw_tooltip_pill(
+            target,
+            theme,
+            &icon.label,
+            formats,
+            D2D_RECT_F {
                 left: tt.x,
                 top: tt.y,
                 right: tt.x + tt.w,
                 bottom: tt.y + tt.h,
             },
-            radiusX: 6.0 * s,
-            radiusY: 6.0 * s,
-        };
-        let bg_b = unsafe { target.CreateSolidColorBrush(&theme.toast_bg.to_d2d(), None)? };
-        let edge_b = unsafe { target.CreateSolidColorBrush(&theme.toast_edge.to_d2d(), None)? };
-        unsafe {
-            target.FillRoundedRectangle(&rr, &bg_b);
-            target.DrawRoundedRectangle(&rr, &edge_b, 1.0, None);
-        }
-        let lr = D2D_RECT_F {
-            left: tt.x + pad,
-            top: tt.y + pad,
-            right: tt.x + tt.w - pad,
-            bottom: tt.y + tt.h - pad,
-        };
-        draw_text(target, &icon.label, &formats.label, lr, &brushes.label);
+        );
     }
 
     // 空栅栏空状态：淡图标 + 引导文案；拖入悬停时改为「松开以收纳」。
@@ -1360,31 +1420,26 @@ fn draw_overflow_tile(
     if ov.count > 0 {
         let text = format!("+{}", ov.count);
         let font = theme.detail_size;
-        let w = text_estimate_width(&text, font) + 8.0 * s;
-        let h = font * 1.5;
+        let w = (text_estimate_width(&text, font) + 10.0 * s).max(18.0 * s);
+        let h = (font * 1.45).max(14.0 * s);
+        let rect = D2D_RECT_F {
+            left: (icon.x + icon.size - w - 1.0 * s).max(icon.x),
+            top: (icon.y + icon.size - h - 1.0 * s).max(icon.y),
+            right: icon.x + icon.size - 1.0 * s,
+            bottom: icon.y + icon.size - 1.0 * s,
+        };
         let badge = D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F {
-                left: (icon.x + icon.size - w - 1.0 * s).max(icon.x),
-                top: (icon.y + icon.size - h - 1.0 * s).max(icon.y),
-                right: icon.x + icon.size - 1.0 * s,
-                bottom: icon.y + icon.size - 1.0 * s,
-            },
+            rect,
             radiusX: h * 0.5,
             radiusY: h * 0.5,
         };
-        let bb = unsafe { target.CreateSolidColorBrush(&color([0.05, 0.06, 0.09, 0.85]), None)? };
-        let tb = unsafe { target.CreateSolidColorBrush(&color([1.0, 1.0, 1.0, 0.95]), None)? };
+        let a = theme.accent;
+        let bb = unsafe { target.CreateSolidColorBrush(&color([a[0], a[1], a[2], 0.92]), None)? };
+        let tb = unsafe { target.CreateSolidColorBrush(&color([1.0, 1.0, 1.0, 0.98]), None)? };
         unsafe {
             target.FillRoundedRectangle(&badge, &bb);
-            target.DrawRoundedRectangle(&badge, &tb, 1.0, None);
         }
-        let lr = D2D_RECT_F {
-            left: badge.rect.left + 4.0 * s,
-            top: badge.rect.top + (h - font * 1.4) / 2.0,
-            right: badge.rect.right - 4.0 * s,
-            bottom: badge.rect.bottom,
-        };
-        draw_text(target, &text, &formats.detail, lr, &tb);
+        draw_text(target, &text, &formats.label_center, rect, &tb);
     }
     Ok(())
 }
@@ -1587,29 +1642,54 @@ fn draw_toast(
         target.DrawRoundedRectangle(&rr, &edge, 1.0 * s, None);
     }
     let pad = 14.0 * s;
-    let text_h = theme.label.size * 1.4;
-    let text_top = toast.rect.y + (toast.rect.h - text_h) / 2.0;
     let text = unsafe { target.CreateSolidColorBrush(&theme.toast_text.to_d2d(), None)? };
     let text_right = toast
         .action
-        .map(|a| a.x - 6.0 * s)
+        .map(|a| a.x - 8.0 * s)
         .unwrap_or(toast.rect.x + toast.rect.w - pad);
     let tr = D2D_RECT_F {
         left: toast.rect.x + pad,
-        top: text_top,
-        right: text_right,
-        bottom: text_top + text_h,
+        top: toast.rect.y,
+        right: text_right.max(toast.rect.x + pad + 1.0),
+        bottom: toast.rect.y + toast.rect.h,
     };
-    draw_text(target, &toast.text, &formats.label, tr, &text);
+    let fmt = if toast.action.is_some() {
+        &formats.edit
+    } else {
+        &formats.label_center
+    };
+    draw_text(target, &toast.text, fmt, tr, &text);
     if let Some(action) = toast.action {
-        let accent = unsafe { target.CreateSolidColorBrush(&color(theme.accent), None)? };
+        let a = theme.accent;
+        let pill_bg =
+            unsafe { target.CreateSolidColorBrush(&color([a[0], a[1], a[2], 0.16]), None)? };
+        let accent = unsafe { target.CreateSolidColorBrush(&color(a), None)? };
+        let pill_h = (action.h - 10.0 * s).max(20.0 * s);
+        let pill_y = action.y + (action.h - pill_h) * 0.5;
+        let prr = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: action.x,
+                top: pill_y,
+                right: action.x + action.w,
+                bottom: pill_y + pill_h,
+            },
+            radiusX: 6.0 * s,
+            radiusY: 6.0 * s,
+        };
+        unsafe { target.FillRoundedRectangle(&prr, &pill_bg) };
         let ar = D2D_RECT_F {
             left: action.x,
-            top: text_top,
+            top: pill_y,
             right: action.x + action.w,
-            bottom: text_top + text_h,
+            bottom: pill_y + pill_h,
         };
-        draw_text_centered(target, &toast.action_label, &formats.label, ar, &accent);
+        draw_text(
+            target,
+            &toast.action_label,
+            &formats.label_center,
+            ar,
+            &accent,
+        );
     }
     Ok(())
 }
@@ -1847,7 +1927,50 @@ fn label_max_width(fence: &SceneFence, icon: &crate::scene::SceneIcon, theme: &T
     }
 }
 
-/// 悬停工具提示：深色圆角气泡，显示截断前的完整标签。位置优先在图标上方，
+/// 绘制统一的 Fluent 圆角悬停名称胶囊：水平+垂直居中单行文字，适配深/浅色主题。
+fn draw_tooltip_pill(
+    target: &ID2D1RenderTarget,
+    theme: &Theme,
+    text: &str,
+    formats: &TextFormats,
+    rect: D2D_RECT_F,
+) {
+    let s = theme.scale;
+    let w = rect.right - rect.left;
+    let h = rect.bottom - rect.top;
+    if w <= 1.0 || h <= 1.0 {
+        return;
+    }
+    let rr = D2D1_ROUNDED_RECT {
+        rect,
+        radiusX: 7.0 * s,
+        radiusY: 7.0 * s,
+    };
+    let bg = theme.toast_bg.to_d2d();
+    let edge = theme.toast_edge.to_d2d();
+    let fg = theme.text_primary.to_d2d();
+    let (Ok(bg_brush), Ok(edge_brush), Ok(fg_brush)) = (
+        unsafe { target.CreateSolidColorBrush(&bg, None) },
+        unsafe { target.CreateSolidColorBrush(&edge, None) },
+        unsafe { target.CreateSolidColorBrush(&fg, None) },
+    ) else {
+        return;
+    };
+    unsafe {
+        target.FillRoundedRectangle(&rr, &bg_brush);
+        target.DrawRoundedRectangle(&rr, &edge_brush, 1.0, None);
+    }
+    let pad_x = 8.0 * s;
+    let tr = D2D_RECT_F {
+        left: rect.left + pad_x,
+        top: rect.top,
+        right: (rect.right - pad_x).max(rect.left + pad_x + 1.0),
+        bottom: rect.bottom,
+    };
+    draw_text(target, text, &formats.label_center, tr, &fg_brush);
+}
+
+/// 悬停工具提示：圆角胶囊，显示截断前的完整标签。位置优先在图标上方，
 /// 空间不足则下方；横向/纵向都钳制在栅栏矩形内（超出区域的部分不可见）。
 #[allow(clippy::too_many_arguments)]
 fn draw_tooltip(
@@ -1855,59 +1978,49 @@ fn draw_tooltip(
     theme: &Theme,
     text: &str,
     formats: &TextFormats,
-    brush: &ID2D1SolidColorBrush,
+    _brush: &ID2D1SolidColorBrush,
     fence: &SceneFence,
     icon: &crate::scene::SceneIcon,
 ) {
     let s = theme.scale;
     let font = theme.label.size;
-    let pad = 7.0 * s;
-    let tw = text_estimate_width(text, font) + pad * 2.0;
-    let th = font * 1.6 + pad * 2.0;
+    let pad_x = 10.0 * s;
+    let pad_y = 5.0 * s;
+    let max_w = (fence.width - 12.0 * s).max(44.0 * s);
+    let tw = (text_estimate_width(text, font) + pad_x * 2.0 + 4.0 * s)
+        .clamp(44.0 * s, max_w)
+        .round();
+    let th = (font * 1.35 + pad_y * 2.0).round();
     if tw <= 0.0 || th <= 0.0 {
         return;
     }
     let gap = 8.0 * s;
+    let extra = icon.size * (icon.scale - 1.0).max(0.0) * 0.5;
     let mut tx = icon.x + icon.size / 2.0 - tw / 2.0;
-    let mut ty = icon.y - th - gap;
-    if ty < fence.y + 4.0 {
+    let mut ty = icon.y - extra - th - gap;
+    if ty < fence.y + 6.0 * s {
         // 上方放不下 → 放到图标下方
-        ty = icon.y + icon.size + gap;
+        ty = icon.y + icon.size + extra + gap;
     }
-    tx = tx.max(fence.x + 4.0).min(fence.x + fence.width - tw - 4.0);
-    ty = ty.max(fence.y + 4.0).min(fence.y + fence.height - th - 4.0);
+    let min_x = fence.x + 6.0 * s;
+    let max_x = (fence.x + fence.width - tw - 6.0 * s).max(min_x);
+    let min_y = fence.y + 6.0 * s;
+    let max_y = (fence.y + fence.height - th - 6.0 * s).max(min_y);
+    tx = tx.clamp(min_x, max_x).round();
+    ty = ty.clamp(min_y, max_y).round();
 
-    let rr = D2D1_ROUNDED_RECT {
-        rect: D2D_RECT_F {
+    draw_tooltip_pill(
+        target,
+        theme,
+        text,
+        formats,
+        D2D_RECT_F {
             left: tx,
             top: ty,
             right: tx + tw,
             bottom: ty + th,
         },
-        radiusX: 6.0 * s,
-        radiusY: 6.0 * s,
-    };
-    let bg = theme.toast_bg.to_d2d();
-    let edge = theme.toast_edge.to_d2d();
-    let bg_brush = match unsafe { target.CreateSolidColorBrush(&bg, None) } {
-        Ok(b) => b,
-        Err(_) => return,
-    };
-    let edge_brush = match unsafe { target.CreateSolidColorBrush(&edge, None) } {
-        Ok(b) => b,
-        Err(_) => return,
-    };
-    unsafe {
-        target.FillRoundedRectangle(&rr, &bg_brush);
-        target.DrawRoundedRectangle(&rr, &edge_brush, 1.0, None);
-    }
-    let tr = D2D_RECT_F {
-        left: tx + pad,
-        top: ty + pad,
-        right: tx + tw - pad,
-        bottom: ty + th - pad,
-    };
-    draw_text(target, text, &formats.label, tr, brush);
+    );
 }
 
 /// 粗略估算文本像素宽度，用于居中/对齐（口径见 `sylva_core::text::estimate_width`）。

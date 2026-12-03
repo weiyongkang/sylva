@@ -2,6 +2,7 @@ name: CI
 
 on:
   push:
+    branches: [main, master]
   pull_request:
 
 jobs:
@@ -12,6 +13,8 @@ jobs:
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
 
       - name: Cache cargo
         uses: actions/cache@v4
@@ -21,15 +24,41 @@ jobs:
             ~/.cargo/git
             target
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
 
-      - name: Build (workspace)
-        run: cargo build --workspace
-
-      - name: Test (workspace)
-        run: cargo test --workspace
+      - name: Format check
+        run: cargo fmt --all -- --check
 
       - name: Clippy (workspace)
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Format check
-        run: cargo fmt --all -- --check
+      - name: Test (workspace)
+        run: cargo test --workspace
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Build graphical installer
+        run: cargo build --release --manifest-path scripts/installer/Cargo.toml
+
+      - name: Package CI preview artifacts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = "ci-artifacts"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          $stage = Join-Path $out "portable"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target\release\sylva.exe" $stage -Force
+          Copy-Item "README.md", "README_EN.md", "LICENSE" $stage -Force
+          Compress-Archive -Path "$stage\*" -DestinationPath "$out\Sylva-preview-windows-x86_64-portable.zip" -Force
+          Copy-Item "scripts\installer\target\release\sylva-installer.exe" "$out\Sylva-Setup-preview-x86_64.exe" -Force
+          Remove-Item $stage -Recurse -Force
+
+      - name: Upload CI build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: sylva-windows-x86_64-preview
+          path: ci-artifacts/*
+          retention-days: 7

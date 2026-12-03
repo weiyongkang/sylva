@@ -12,7 +12,8 @@
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, FindWindowExW, FindWindowW, GA_ROOT, GetAncestor, GetClassNameW, GetParent,
-    GetWindowThreadProcessId, SMTO_NORMAL, SW_HIDE, SW_SHOW, SendMessageTimeoutW, ShowWindow,
+    GetWindowThreadProcessId, IsWindowVisible, SMTO_NORMAL, SW_HIDE, SW_SHOW, SendMessageTimeoutW,
+    ShowWindow,
 };
 use windows::core::{BOOL, PCWSTR};
 
@@ -51,10 +52,10 @@ impl DesktopHierarchy {
             return true;
         }
         match self.list_view {
-            Some(lv) if !lv.is_invalid() => {
-                let _hid = unsafe { ShowWindow(lv, SW_HIDE) };
-                true
-            }
+            Some(lv) if !lv.is_invalid() => unsafe {
+                let _hid = ShowWindow(lv, SW_HIDE);
+                !IsWindowVisible(lv).as_bool()
+            },
             _ => false,
         }
     }
@@ -73,6 +74,7 @@ impl DesktopHierarchy {
 }
 
 /// 动态查找并隐藏当前桌面图标列表（不依赖缓存句柄）。
+/// 若受 Windows UIPI 权限隔离限制导致 `ShowWindow(SW_HIDE)` 未生效，返回 `false` 并记告警。
 pub fn hide_desktop_icons() -> bool {
     let Some(def_view) = find_def_view() else {
         return false;
@@ -82,6 +84,9 @@ pub fn hide_desktop_icons() -> bool {
     };
     unsafe {
         let _ = ShowWindow(list_view, SW_HIDE);
+        if IsWindowVisible(list_view).as_bool() {
+            return false;
+        }
     }
     true
 }

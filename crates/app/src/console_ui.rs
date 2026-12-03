@@ -164,11 +164,12 @@ pub(crate) fn build_console(rt: &Runtime, anim: &ConsoleAnim) -> SceneConsole {
         })
         .collect();
 
-    // 右侧统一裁剪视口（System / Recovery / Fence 三页共用）
+    // 右侧统一裁剪视口（System / Recovery / Fence 三页共用）：左右对称 14*s 留白，
+    // 仅在内容超出需要滚动条时再给右侧细滚动条预留 6*s 轨道，消除右侧多余空白带。
     let sep_x = panel.x + nav_w + 24.0 * s;
     let content_x = sep_x + 14.0 * s;
     let content_top = panel.y + title_h + 12.0 * s;
-    let content_w = (panel.x + panel.w - 14.0 * s - content_x).max(240.0 * s);
+    let content_w = (panel.x + panel.w - 14.0 * s - content_x).max(200.0 * s);
     let content_h = (panel.y + panel.h - 12.0 * s - content_top).max(120.0 * s);
     let detail_view = RectF {
         x: content_x,
@@ -176,14 +177,14 @@ pub(crate) fn build_console(rt: &Runtime, anim: &ConsoleAnim) -> SceneConsole {
         w: content_w,
         h: content_h,
     };
-    let card_w = (content_w - 8.0 * s).max(220.0 * s);
 
     let (system_view, recovery_view, fence_detail, content_total_h) = match rt.console_page {
         ConsolePage::System => {
-            let (sv, h) = build_system_view(rt, content_x, content_top, card_w, 0.0);
+            let (sv, h) = build_system_view(rt, content_x, content_top, content_w, 0.0);
             let max_s = (h - content_h).max(0.0);
             let scroll = rt.detail_scroll.clamp(0.0, max_s);
-            let (sv, h) = if scroll > 0.5 {
+            let (sv, h) = if max_s > 0.5 {
+                let card_w = (content_w - 6.0 * s).max(180.0 * s);
                 build_system_view(rt, content_x, content_top, card_w, scroll)
             } else {
                 (sv, h)
@@ -191,10 +192,11 @@ pub(crate) fn build_console(rt: &Runtime, anim: &ConsoleAnim) -> SceneConsole {
             (Some(sv), None, None, h)
         }
         ConsolePage::Recovery => {
-            let (rv, h) = build_recovery_view(rt, content_x, content_top, card_w, 0.0);
+            let (rv, h) = build_recovery_view(rt, content_x, content_top, content_w, 0.0);
             let max_s = (h - content_h).max(0.0);
             let scroll = rt.detail_scroll.clamp(0.0, max_s);
-            let (rv, h) = if scroll > 0.5 {
+            let (rv, h) = if max_s > 0.5 {
+                let card_w = (content_w - 6.0 * s).max(180.0 * s);
                 build_recovery_view(rt, content_x, content_top, card_w, scroll)
             } else {
                 (rv, h)
@@ -203,10 +205,12 @@ pub(crate) fn build_console(rt: &Runtime, anim: &ConsoleAnim) -> SceneConsole {
         }
         ConsolePage::Fence => {
             if fence_n > 0 {
-                let (fd, h) = build_fence_detail_view(rt, sel, content_x, content_top, card_w, 0.0);
+                let (fd, h) =
+                    build_fence_detail_view(rt, sel, content_x, content_top, content_w, 0.0);
                 let max_s = (h - content_h).max(0.0);
                 let scroll = rt.detail_scroll.clamp(0.0, max_s);
-                let (fd, h) = if scroll > 0.5 {
+                let (fd, h) = if max_s > 0.5 {
+                    let card_w = (content_w - 6.0 * s).max(180.0 * s);
                     build_fence_detail_view(rt, sel, content_x, content_top, card_w, scroll)
                 } else {
                     (fd, h)

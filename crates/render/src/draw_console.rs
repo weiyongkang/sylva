@@ -293,10 +293,10 @@ fn draw_header_bar(
         &title_b,
     );
 
-    // 右侧状态摘要（如 "栅栏模式 · 3 个栅栏"）
+    // 右侧状态摘要（如 "栅栏模式 · 3 个栅栏"），按实际中英文字宽紧致贴合
     if !c.status_summary.is_empty() && c.close.x - (c.x + 195.0 * s) > 100.0 * s {
-        let pill_w = (c.status_summary.chars().count() as f32 * 9.5 * s + 18.0 * s)
-            .min(c.close.x - (c.x + 200.0 * s));
+        let est_w = sylva_core::text::estimate_width(&c.status_summary, theme.detail_size);
+        let pill_w = (est_w + 20.0 * s).min(c.close.x - (c.x + 200.0 * s));
         let pill_h = 22.0 * s;
         let pill_r = RectF {
             x: c.close.x - pill_w - 10.0 * s,
@@ -305,11 +305,16 @@ fn draw_header_bar(
             h: pill_h,
         };
         let pill_bg = brush(target, theme.control_bg)?;
+        let pill_edge = brush(target, theme.card_border)?;
         let pill_fg = brush(target, theme.text_secondary)?;
-        unsafe { target.FillRoundedRectangle(&rr(pill_r, pill_h * 0.5), &pill_bg) };
+        let prr = rr(pill_r, pill_h * 0.5);
+        unsafe {
+            target.FillRoundedRectangle(&prr, &pill_bg);
+            target.DrawRoundedRectangle(&prr, &pill_edge, 1.0, None);
+        }
         let tr = D2D_RECT_F {
             left: pill_r.x + 6.0 * s,
-            top: pill_r.y + (pill_r.h - theme.detail_size * 1.4) * 0.5,
+            top: pill_r.y + (pill_r.h - theme.detail_size * 1.35) * 0.5,
             right: pill_r.x + pill_r.w - 6.0 * s,
             bottom: pill_r.y + pill_r.h,
         };
@@ -743,7 +748,7 @@ fn draw_system_page(
         target,
         theme,
         sv.quick_hide_btn,
-        "快速隐藏 (Ctrl+Alt+H)",
+        "快速隐藏 (Ctrl+Shift+H)",
         false,
         matches!(c.hover_zone, Some(ConsoleZone::QuickHide)),
         BtnTone::Neutral,
@@ -773,7 +778,7 @@ fn draw_system_page(
         target,
         theme,
         sv.tidy_fences_btn,
-        "一键整理栅栏",
+        "智能一键整理",
         false,
         matches!(c.hover_zone, Some(ConsoleZone::TidyFences)),
         BtnTone::Neutral,

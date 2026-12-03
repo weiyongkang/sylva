@@ -17,10 +17,18 @@ fn main() {
         .join("assets")
         .join("sylva.ico");
     println!("cargo:rerun-if-changed={}", icon.display());
+    println!("cargo:rerun-if-env-changed=PROFILE");
     let mut res = winresource::WindowsResource::new();
     // 路径交给 rc.exe 时按字面使用：直接给绝对路径，避免 cwd 歧义
     res.set_icon(&icon.to_string_lossy());
-    res.set_manifest(MANIFEST);
+    // Release 版（双击 dist\sylva.exe）自动请求管理员权限，避免受高权限 Explorer 的 UIPI 隔离；
+    // Debug / cargo test 保持 asInvoker，确保非提权终端下单元测试正常执行不报 os error 740。
+    let is_release = std::env::var("PROFILE").as_deref() == Ok("release");
+    res.set_manifest(if is_release {
+        MANIFEST_RELEASE
+    } else {
+        MANIFEST_DEBUG
+    });
     match res.compile() {
         Ok(()) => {}
         Err(e) => {
@@ -37,7 +45,34 @@ fn main() {
 /// Per-Monitor v2 感知清单：高缩放下原生渲染（清晰），跨显示器 DPI 变化实时重排。
 /// `true/pm`（SMI/2005）供 Win8.1 回退，`PerMonitorV2`（SMI/2016）为 Win10 1703+ 主路径。
 /// 与 scripts/installer 的清单一致，仅 assemblyIdentity 名称不同。
-const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+const MANIFEST_RELEASE: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity type="win32" name="Sylva.App" version="0.1.0.0" processorArchitecture="*"/>
+  <description>Sylva Desktop Fences</description>
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="requireAdministrator" uiAccess="false"/>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
+      <supportedOS Id="{1f676c76-80e1-4239-95bb-83d0f6d0da78}"/>
+      <supportedOS Id="{4a2f28e3-53b9-4441-ba9c-d69d4a4a6e38}"/>
+    </application>
+  </compatibility>
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
+      <longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>
+    </windowsSettings>
+  </application>
+</assembly>"#;
+
+const MANIFEST_DEBUG: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
   <assemblyIdentity type="win32" name="Sylva.App" version="0.1.0.0" processorArchitecture="*"/>
   <description>Sylva Desktop Fences</description>
